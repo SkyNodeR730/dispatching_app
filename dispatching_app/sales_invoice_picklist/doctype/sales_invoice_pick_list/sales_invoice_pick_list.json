@@ -21,7 +21,6 @@
   "column_break_settings",
   "prompt_user_for_warehouse",
   "consider_project_for_item_picker",
-  "source_invoices_section",
   "source_invoices",
   "items_section",
   "items",
@@ -104,7 +103,7 @@
    "options": "Barcode"
   },
   {
-   "default": "1",
+   "default": "0",
    "fieldname": "group_same_items",
    "fieldtype": "Check",
    "label": "Group Same Items"
@@ -126,25 +125,22 @@
    "label": "Consider Project for Item Picker"
   },
   {
-   "fieldname": "source_invoices_section",
-   "fieldtype": "Section Break",
-   "label": "Saved Sales Invoices (Draft Only)"
-  },
-  {
    "fieldname": "source_invoices",
    "fieldtype": "Table",
+   "hidden": 1,
    "label": "Source Invoices",
-   "options": "Sales Invoice Pick List Source"
+   "options": "Sales Invoice Pick List Source",
+   "print_hide": 1
   },
   {
    "fieldname": "items_section",
    "fieldtype": "Section Break",
-   "label": "Items to Pick"
+   "label": "Picked Qty Adjustment"
   },
   {
    "fieldname": "items",
    "fieldtype": "Table",
-   "label": "Items",
+   "label": "Items to Pick",
    "options": "Sales Invoice Pick List Item"
   },
   {
@@ -176,7 +172,7 @@
    "link_fieldname": "pick_list"
   }
  ],
- "modified": "2026-12-04 10:00:00.000000",
+ "modified": "2026-12-04 12:40:00.000000",
  "modified_by": "Administrator",
  "module": "Sales Invoice Picklist",
  "name": "Sales Invoice Pick List",

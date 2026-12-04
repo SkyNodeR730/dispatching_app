@@ -58,14 +58,6 @@ frappe.ui.form.on("Sales Invoice Pick List", {
 		}
 	},
 
-	validate(frm) {
-		sipick_remove_blank_items(frm);
-	},
-
-	before_save(frm) {
-		sipick_remove_blank_items(frm);
-	},
-
 	company(frm) {
 		if (frm.doc.source_invoices && frm.doc.source_invoices.length) {
 			frappe.show_alert({
@@ -204,23 +196,15 @@ frappe.ui.form.on("Sales Invoice Pick List Item", {
 	},
 });
 
-function sipick_remove_blank_items(frm) {
-	const items = frm.doc.items || [];
-	const cleaned = items.filter((row) => row && row.item_code);
-	if (cleaned.length !== items.length) {
-		frm.doc.items = cleaned;
-		cleaned.forEach((row, idx) => {
-			row.idx = idx + 1;
-		});
-		frm.refresh_field("items");
-	}
-}
-
 function sipick_configure_items_grid(frm) {
+	if (frm._items_grid_configured) {
+		return;
+	}
 	const grid = frm.fields_dict.items && frm.fields_dict.items.grid;
 	if (!grid) {
 		return;
 	}
+	frm._items_grid_configured = true;
 	const df_picked = frappe.meta.get_docfield("Sales Invoice Pick List Item", "picked", frm.doc.name);
 	if (df_picked) {
 		df_picked.in_list_view = 0;
@@ -228,14 +212,9 @@ function sipick_configure_items_grid(frm) {
 		df_picked.read_only = 1;
 	}
 	const picked_col = grid.get_docfield && grid.get_docfield("picked");
-	if (!picked_col || picked_col.in_list_view !== 0 || picked_col.hidden !== 1) {
+	if (picked_col && (picked_col.in_list_view !== 0 || picked_col.hidden !== 1)) {
 		grid.update_docfield_property("picked", "in_list_view", 0);
 		grid.update_docfield_property("picked", "hidden", 1);
-	}
-	const picked_qty_col = grid.get_docfield && grid.get_docfield("picked_qty");
-	if (!picked_qty_col || picked_qty_col.in_list_view !== 1 || picked_qty_col.read_only !== 0) {
-		grid.update_docfield_property("picked_qty", "in_list_view", 1);
-		grid.update_docfield_property("picked_qty", "read_only", 0);
 	}
 }
 
@@ -245,9 +224,14 @@ function sipick_open_invoice_selector(frm) {
 		return;
 	}
 
-	const existing = (frm.doc.source_invoices || [])
-		.map((r) => r.sales_invoice)
-		.filter(Boolean);
+	const existing = Array.from(
+		new Set(
+			[
+				...(frm.doc.source_invoices || []).map((r) => r.sales_invoice),
+				...(frm.doc.items || []).map((r) => r.sales_invoice),
+			].filter(Boolean)
+		)
+	);
 
 	const FILTER_FIELDS = [
 		{ fieldname: "name", label: __("ID"), type: "text" },
@@ -685,7 +669,7 @@ function sipick_build_items_summary(frm) {
 				if (r.message) {
 					frm.clear_table("items");
 					(r.message.items || []).forEach((row) => {
-						if (!row || !row.item_code || flt(row.qty) <= 0) {
+						if (!row || !row.item_code) {
 							return;
 						}
 						const qty = flt(row.qty);
@@ -695,20 +679,21 @@ function sipick_build_items_summary(frm) {
 								: qty;
 						frm.add_child("items", {
 							item_code: row.item_code,
+							sales_invoice: row.sales_invoice || "",
+							customer_name: row.customer_name || "",
+							qty: qty,
+							picked_qty: picked_qty,
 							item_name: row.item_name || "",
 							description: row.description || "",
 							warehouse: row.warehouse || "",
 							uom: row.uom || "",
 							stock_uom: row.stock_uom || "",
 							conversion_factor: flt(row.conversion_factor) || 1.0,
-							qty: qty,
 							stock_qty: flt(row.stock_qty) || qty * (flt(row.conversion_factor) || 1.0),
-							picked_qty: picked_qty,
 							picked: qty > 0 && picked_qty >= qty ? 1 : 0,
 							batch_no: row.batch_no || "",
 							serial_no: row.serial_no || "",
 							serial_and_batch_bundle: row.serial_and_batch_bundle || "",
-							sales_invoice: row.sales_invoice || "",
 							sales_invoice_item: row.sales_invoice_item || "",
 							source_invoice_refs: row.source_invoice_refs || "",
 						});
@@ -798,23 +783,63 @@ function sipick_render_summary(frm) {
 	if (!sources.length && !items.length) {
 		wrapper.html(
 			`<div class="sipick-empty-state">${__(
-				"Select saved Sales Invoices (Draft) and click Build Items Summary to view the picking breakdown."
+				"Click Actions \u2192 Get Saved Sales Invoices to load Draft Sales Invoices."
 			)}</div>`
 		);
 		return;
 	}
 
-	const invoice_count = new Set(sources.map((r) => r.sales_invoice)).size;
+	const invoice_set = new Set([
+		...sources.map((r) => r.sales_invoice),
+		...items.map((r) => r.sales_invoice).filter(Boolean),
+	]);
+	const invoice_count = invoice_set.size;
 	const sku_count = new Set(items.map((r) => r.item_code).filter(Boolean)).size;
 	const total_qty = items.reduce((acc, r) => acc + flt(r.qty), 0);
 	const total_picked = items.reduce((acc, r) => acc + flt(r.picked_qty), 0);
 	const pct = total_qty > 0 ? Math.min(100, (total_picked / total_qty) * 100) : 0;
 	const total_value = sources.reduce((acc, r) => acc + flt(r.grand_total), 0);
 
-	const rows_html = items
-		.map((item, index) => {
-			const qty = flt(item.qty);
-			const picked = flt(item.picked_qty);
+	// Aggregate by (item_code, uom) for the consolidated Item Summary table
+	const summary_map = new Map();
+	items.forEach((item) => {
+		const uom = item.uom || item.stock_uom || "";
+		const key = `${item.item_code || ""}::${uom}`;
+		if (!summary_map.has(key)) {
+			summary_map.set(key, {
+				item_code: item.item_code || "",
+				item_name: item.item_name || "",
+				warehouse: item.warehouse || "",
+				uom,
+				qty: 0,
+				picked_qty: 0,
+				invoices: [],
+			});
+		}
+		const bucket = summary_map.get(key);
+		bucket.qty += flt(item.qty);
+		bucket.picked_qty += flt(item.picked_qty);
+		if (item.warehouse && !bucket.warehouse.includes(item.warehouse)) {
+			bucket.warehouse = bucket.warehouse
+				? `${bucket.warehouse}, ${item.warehouse}`
+				: item.warehouse;
+		}
+		const refs = item.source_invoice_refs || item.sales_invoice || "";
+		refs
+			.split(",")
+			.map((x) => x.trim())
+			.filter(Boolean)
+			.forEach((ref) => {
+				if (!bucket.invoices.includes(ref)) {
+					bucket.invoices.push(ref);
+				}
+			});
+	});
+
+	const rows_html = Array.from(summary_map.values())
+		.map((bucket, index) => {
+			const qty = flt(bucket.qty);
+			const picked = flt(bucket.picked_qty);
 			const remaining = Math.max(0, qty - picked);
 			let badge_cls = "sipick-badge sipick-badge-pending";
 			let badge_text = __("Pending");
@@ -825,15 +850,15 @@ function sipick_render_summary(frm) {
 				badge_cls = "sipick-badge sipick-badge-partial";
 				badge_text = __("Partial");
 			}
-			const refs = item.source_invoice_refs || item.sales_invoice || "";
+			const refs = bucket.invoices.join(", ");
 			return `
 				<tr>
 					<td>${index + 1}</td>
-					<td><strong>${frappe.utils.escape_html(item.item_code || "")}</strong><br>
-						<span class="text-muted small">${frappe.utils.escape_html(item.item_name || "")}</span>
+					<td><strong>${frappe.utils.escape_html(bucket.item_code)}</strong><br>
+						<span class="text-muted small">${frappe.utils.escape_html(bucket.item_name)}</span>
 					</td>
-					<td>${frappe.utils.escape_html(item.warehouse || "-")}</td>
-					<td>${frappe.utils.escape_html(item.uom || "-")}</td>
+					<td>${frappe.utils.escape_html(bucket.warehouse || "-")}</td>
+					<td>${frappe.utils.escape_html(bucket.uom || "-")}</td>
 					<td class="text-right">${flt(qty, 3)}</td>
 					<td class="text-right">${flt(picked, 3)}</td>
 					<td class="text-right">${flt(remaining, 3)}</td>

@@ -131,22 +131,24 @@ class SavedInvoiceQtyEditor(Document):
 		for r in rows:
 			qty = flt(r.current_qty)
 			rate = flt(r.rate)
-			row_data = {
-				"sales_invoice": r.sales_invoice,
-				"customer": r.customer,
-				"customer_name": r.customer_name,
-				"sales_invoice_item": r.sales_invoice_item,
-				"item_code": r.item_code,
-				"item_name": r.item_name,
-				"uom": r.uom,
-				"current_qty": qty,
-				"new_qty": qty,
-				"qty_diff": 0.0,
-				"rate": rate,
-				"amount": qty * rate,
-			}
-			self.append("editor_rows", row_data)
-			result.append(dict(row_data))
+			child = self.append(
+				"editor_rows",
+				{
+					"sales_invoice": r.sales_invoice,
+					"customer": r.customer,
+					"customer_name": r.customer_name,
+					"sales_invoice_item": r.sales_invoice_item,
+					"item_code": r.item_code,
+					"item_name": r.item_name,
+					"uom": r.uom,
+					"current_qty": qty,
+					"new_qty": qty,
+					"qty_diff": 0.0,
+					"rate": rate,
+					"amount": qty * rate,
+				},
+			)
+			result.append(child.as_dict())
 
 		return result
 

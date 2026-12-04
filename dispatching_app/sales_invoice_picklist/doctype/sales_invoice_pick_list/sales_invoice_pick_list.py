@@ -16,25 +16,10 @@ class SalesInvoicePickList(Document):
 	def onload(self):
 		self.set_onload("item_summary_html", self.get_item_summary_html())
 
-	def before_validate(self):
-		self.clean_blank_items()
-
 	def validate(self):
-		self.clean_blank_items()
 		self.validate_source_invoices()
 		self.validate_items()
 		self.set_status()
-
-	def before_save(self):
-		self.clean_blank_items()
-
-	def clean_blank_items(self):
-		"""Remove any blank/empty item rows before mandatory validation without altering picked_qty."""
-		valid_rows = [row for row in (self.items or []) if row.item_code]
-		if len(valid_rows) != len(self.items or []):
-			self.set("items", valid_rows)
-		for idx, row in enumerate(self.items or [], start=1):
-			row.idx = idx
 
 	def before_submit(self):
 		self.validate_source_invoices()
@@ -113,6 +98,12 @@ class SalesInvoicePickList(Document):
 				row.grand_total = inv.grand_total
 				row.status = inv.status
 
+		for item in self.items or []:
+			if item.sales_invoice and not item.customer_name:
+				inv = verified.get(item.sales_invoice)
+				if inv:
+					item.customer_name = inv.customer_name
+
 		return verified
 
 	def validate_items(self):
@@ -181,6 +172,7 @@ class SalesInvoicePickList(Document):
 			SELECT
 				sii.name AS sales_invoice_item,
 				sii.parent AS sales_invoice,
+				si.customer_name,
 				sii.item_code,
 				sii.item_name,
 				sii.description,
@@ -206,8 +198,6 @@ class SalesInvoicePickList(Document):
 
 		grouped = OrderedDict()
 		for item in invoice_items:
-			if not item.item_code or flt(item.qty) <= 0:
-				continue
 			warehouse = item.warehouse or fallback_wh
 			uom = item.uom or item.stock_uom
 			cf = flt(item.conversion_factor) or 1.0
@@ -238,14 +228,18 @@ class SalesInvoicePickList(Document):
 						"serial_no": item.serial_no,
 						"serial_and_batch_bundle": item.serial_and_batch_bundle,
 						"sales_invoice": item.sales_invoice,
+						"customer_name": item.customer_name or "",
 						"sales_invoice_item": item.sales_invoice_item,
 						"_invoices": [],
+						"_customers": [],
 					}
 				entry = grouped[key]
 				entry["qty"] += qty
 				entry["stock_qty"] += stock_qty
 				if item.sales_invoice not in entry["_invoices"]:
 					entry["_invoices"].append(item.sales_invoice)
+				if item.customer_name and item.customer_name not in entry["_customers"]:
+					entry["_customers"].append(item.customer_name)
 			else:
 				row_key = item.sales_invoice_item
 				grouped[row_key] = {
@@ -264,15 +258,20 @@ class SalesInvoicePickList(Document):
 					"serial_no": item.serial_no,
 					"serial_and_batch_bundle": item.serial_and_batch_bundle,
 					"sales_invoice": item.sales_invoice,
+					"customer_name": item.customer_name or "",
 					"sales_invoice_item": item.sales_invoice_item,
 					"_invoices": [item.sales_invoice],
+					"_customers": [item.customer_name] if item.customer_name else [],
 				}
 
 		self.set("items", [])
 		serialized_items = []
 		for entry in grouped.values():
 			inv_refs = entry.pop("_invoices")
+			cust_refs = entry.pop("_customers")
 			entry["source_invoice_refs"] = ", ".join(inv_refs)
+			if cust_refs:
+				entry["customer_name"] = ", ".join(cust_refs)
 			if len(inv_refs) > 1:
 				entry["sales_invoice"] = inv_refs[0]
 				entry["sales_invoice_item"] = ""
@@ -377,18 +376,21 @@ class SalesInvoicePickList(Document):
 
 	@frappe.whitelist()
 	def get_item_summary_html(self):
-		"""Render an HTML summary card and item-wise breakdown across selected saved Sales Invoices."""
+		"""Render an HTML summary card and consolidated SKU-wise breakdown across selected saved Sales Invoices."""
 		source_rows = self.source_invoices or []
 		items = self.items or []
 
 		if not source_rows and not items:
 			return (
 				'<div class="sipick-empty-state">'
-				+ escape_html(_("Select saved Sales Invoices (Draft) and click Build Items Summary to view the picking breakdown."))
+				+ escape_html(_("Click Actions -> Get Saved Sales Invoices to load Draft Sales Invoices."))
 				+ "</div>"
 			)
 
-		total_invoices = len({r.sales_invoice for r in source_rows if r.sales_invoice})
+		invoice_set = {r.sales_invoice for r in source_rows if r.sales_invoice} | {
+			r.sales_invoice for r in items if r.sales_invoice
+		}
+		total_invoices = len(invoice_set)
 		unique_skus = len({r.item_code for r in items if r.item_code})
 		total_qty = sum(flt(r.qty) for r in items)
 		total_picked = sum(flt(r.picked_qty) for r in items)
@@ -396,10 +398,34 @@ class SalesInvoicePickList(Document):
 		total_invoice_value = sum(flt(r.grand_total) for r in source_rows)
 		currency = frappe.get_cached_value("Company", self.company, "default_currency") if self.company else ""
 
+		# Aggregate by (item_code, uom) for the final Item Summary table
+		summary_map = OrderedDict()
+		for item in items:
+			key = (item.item_code or "", item.uom or item.stock_uom or "")
+			if key not in summary_map:
+				summary_map[key] = {
+					"item_code": item.item_code or "",
+					"item_name": item.item_name or "",
+					"warehouse": item.warehouse or "",
+					"uom": item.uom or item.stock_uom or "",
+					"qty": 0.0,
+					"picked_qty": 0.0,
+					"invoices": [],
+				}
+			bucket = summary_map[key]
+			bucket["qty"] += flt(item.qty)
+			bucket["picked_qty"] += flt(item.picked_qty)
+			if item.warehouse and item.warehouse not in bucket["warehouse"]:
+				bucket["warehouse"] = f"{bucket['warehouse']}, {item.warehouse}" if bucket["warehouse"] else item.warehouse
+			refs = item.source_invoice_refs or item.sales_invoice or ""
+			for ref in [x.strip() for x in refs.split(",") if x.strip()]:
+				if ref not in bucket["invoices"]:
+					bucket["invoices"].append(ref)
+
 		rows_html = []
-		for idx, item in enumerate(items, start=1):
-			qty = flt(item.qty)
-			picked = flt(item.picked_qty)
+		for idx, bucket in enumerate(summary_map.values(), start=1):
+			qty = flt(bucket["qty"])
+			picked = flt(bucket["picked_qty"])
 			remaining = max(0.0, qty - picked)
 			if qty > 0 and picked >= qty:
 				badge_cls = "sipick-badge sipick-badge-complete"
@@ -411,16 +437,16 @@ class SalesInvoicePickList(Document):
 				badge_cls = "sipick-badge sipick-badge-pending"
 				badge_text = _("Pending")
 
-			invoice_refs = item.source_invoice_refs or item.sales_invoice or ""
+			invoice_refs = ", ".join(bucket["invoices"])
 			rows_html.append(
 				f"""
 				<tr>
 					<td>{idx}</td>
-					<td><strong>{escape_html(item.item_code or '')}</strong><br>
-						<span class="text-muted small">{escape_html(item.item_name or '')}</span>
+					<td><strong>{escape_html(bucket['item_code'])}</strong><br>
+						<span class="text-muted small">{escape_html(bucket['item_name'])}</span>
 					</td>
-					<td>{escape_html(item.warehouse or '-')}</td>
-					<td>{escape_html(item.uom or '-')}</td>
+					<td>{escape_html(bucket['warehouse'] or '-')}</td>
+					<td>{escape_html(bucket['uom'] or '-')}</td>
 					<td class="text-right">{frappe.format_value(qty, {'fieldtype': 'Float'})}</td>
 					<td class="text-right">{frappe.format_value(picked, {'fieldtype': 'Float'})}</td>
 					<td class="text-right">{frappe.format_value(remaining, {'fieldtype': 'Float'})}</td>
