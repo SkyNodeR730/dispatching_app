@@ -252,16 +252,19 @@ class TestSalesInvoicePickList(FrappeTestCase):
 		self.assertTrue(all(row.item_name for row in pick.items))
 		self.assertTrue(all(row.customer_name for row in pick.items))
 
-		# Verify item-wise summary aggregation and discrepancy highlighting
+		# Verify item-wise summary aggregation, stock_qty, and highlighting
 		pick.items[0].picked_qty = 1  # _Test Item: total qty=6, total picked=5
 		summary = pick.get_item_summary_rows()
 		self.assertEqual(len(summary["rows"]), 2)
 		self.assertEqual(summary["rows"][0]["item_code"], "_Test Item")
+		self.assertIn("stock_qty", summary["rows"][0])
+		self.assertIn("total_stock_qty", summary)
 		self.assertEqual(summary["rows"][0]["qty"], 6)
 		self.assertEqual(summary["rows"][0]["picked_qty"], 5)
 		self.assertEqual(summary["total_qty"], 14)
 		self.assertEqual(summary["total_picked_qty"], 13)
+		self.assertEqual(summary["draft_invoices"], sorted([si1.name, si2.name]))
 
 		html = pick.get_item_summary_html()
-		for expected_header in ("Item Code", "Item Name", "Qty", "Picked Qty", "Total", "sipick-summary-row-diff"):
+		for expected_header in ("Item Code", "Item Name", "Stock Qty", "Qty", "Picked Qty", "Total", "sipick-summary-row-"):
 			self.assertIn(expected_header, html)

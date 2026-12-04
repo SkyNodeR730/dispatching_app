@@ -6,6 +6,7 @@ from frappe.model.document import Document
 from frappe.utils import cint, escape_html, flt, fmt_money, getdate, today
 
 from dispatching_app.api import (
+	get_bin_stock_qty_map,
 	get_saved_sales_invoices,
 	resolve_barcode,
 	validate_saved_sales_invoices,
@@ -14,6 +15,8 @@ from dispatching_app.api import (
 
 class SalesInvoicePickList(Document):
 	def onload(self):
+		if self.docstatus == 0:
+			self.refresh_stock_qty()
 		self.set_onload("item_summary_html", self.get_item_summary_html())
 
 	def on_update(self):
@@ -111,6 +114,25 @@ class SalesInvoicePickList(Document):
 
 		return verified
 
+	def refresh_stock_qty(self):
+		"""Populate stock_qty on every item row from Bin.actual_qty."""
+		items = self.items or []
+		if not items:
+			return
+		stock_map = get_bin_stock_qty_map(
+			[row.item_code for row in items if row.item_code],
+			company=self.company,
+		)
+		by_wh = stock_map["by_item_warehouse"]
+		by_company = stock_map["by_item_company"]
+		for row in items:
+			if not row.item_code:
+				row.stock_qty = 0.0
+			elif row.warehouse:
+				row.stock_qty = flt(by_wh.get((row.item_code, row.warehouse), 0.0))
+			else:
+				row.stock_qty = flt(by_company.get(row.item_code, 0.0))
+
 	def validate_items(self):
 		for row in self.items or []:
 			if flt(row.qty) <= 0:
@@ -131,8 +153,8 @@ class SalesInvoicePickList(Document):
 				)
 			cf = flt(row.conversion_factor) or 1.0
 			row.conversion_factor = cf
-			row.stock_qty = flt(row.qty) * cf
 			row.picked = 1 if (flt(row.qty) > 0 and flt(row.picked_qty) >= flt(row.qty)) else 0
+		self.refresh_stock_qty()
 
 	def _resolve_fallback_warehouse(self, default_warehouse=None):
 		if default_warehouse:
@@ -201,13 +223,24 @@ class SalesInvoicePickList(Document):
 			as_dict=True,
 		)
 
+		stock_map = get_bin_stock_qty_map(
+			[item.item_code for item in invoice_items if item.item_code],
+			company=self.company,
+		)
+		by_wh = stock_map["by_item_warehouse"]
+		by_company = stock_map["by_item_company"]
+
 		grouped = OrderedDict()
 		for item in invoice_items:
 			warehouse = item.warehouse or fallback_wh
 			uom = item.uom or item.stock_uom
 			cf = flt(item.conversion_factor) or 1.0
 			qty = flt(item.qty)
-			stock_qty = flt(item.stock_qty) if item.stock_qty else qty * cf
+			bin_stock_qty = (
+				flt(by_wh.get((item.item_code, warehouse), 0.0))
+				if warehouse
+				else flt(by_company.get(item.item_code, 0.0))
+			)
 			item_name = (
 				item.item_name
 				or frappe.get_cached_value("Item", item.item_code, "item_name")
@@ -231,7 +264,7 @@ class SalesInvoicePickList(Document):
 						"stock_uom": item.stock_uom,
 						"conversion_factor": cf,
 						"qty": 0.0,
-						"stock_qty": 0.0,
+						"stock_qty": bin_stock_qty,
 						"picked_qty": 0.0,
 						"picked": 0,
 						"batch_no": item.batch_no,
@@ -245,7 +278,6 @@ class SalesInvoicePickList(Document):
 					}
 				entry = grouped[key]
 				entry["qty"] += qty
-				entry["stock_qty"] += stock_qty
 				if item.sales_invoice not in entry["_invoices"]:
 					entry["_invoices"].append(item.sales_invoice)
 				if item.customer_name and item.customer_name not in entry["_customers"]:
@@ -261,7 +293,7 @@ class SalesInvoicePickList(Document):
 					"stock_uom": item.stock_uom,
 					"conversion_factor": cf,
 					"qty": qty,
-					"stock_qty": stock_qty,
+					"stock_qty": bin_stock_qty,
 					"picked_qty": 0.0,
 					"picked": 0,
 					"batch_no": item.batch_no,
@@ -421,6 +453,7 @@ class SalesInvoicePickList(Document):
 			draft_invoices = set(draft_rows)
 
 		summary_map = {}
+		item_codes = []
 		for item in items:
 			if not item.item_code:
 				continue
@@ -429,6 +462,7 @@ class SalesInvoicePickList(Document):
 
 			code = item.item_code
 			if code not in summary_map:
+				item_codes.append(code)
 				item_name = (
 					item.item_name
 					or frappe.get_cached_value("Item", code, "item_name")
@@ -437,12 +471,27 @@ class SalesInvoicePickList(Document):
 				summary_map[code] = {
 					"item_code": code,
 					"item_name": item_name,
+					"stock_qty": 0.0,
 					"qty": 0.0,
 					"picked_qty": 0.0,
+					"_warehouses": set(),
 				}
 			bucket = summary_map[code]
 			bucket["qty"] += flt(item.qty)
 			bucket["picked_qty"] += flt(item.picked_qty)
+			if item.warehouse:
+				bucket["_warehouses"].add(item.warehouse)
+
+		stock_map = get_bin_stock_qty_map(item_codes, company=self.company)
+		by_wh = stock_map["by_item_warehouse"]
+		by_company = stock_map["by_item_company"]
+
+		for code, bucket in summary_map.items():
+			whs = bucket.pop("_warehouses")
+			if whs:
+				bucket["stock_qty"] = sum(flt(by_wh.get((code, wh), 0.0)) for wh in whs)
+			else:
+				bucket["stock_qty"] = flt(by_company.get(code, 0.0))
 
 		sorted_rows = sorted(
 			summary_map.values(),
@@ -452,6 +501,7 @@ class SalesInvoicePickList(Document):
 			),
 		)
 
+		total_stock_qty = sum(flt(r["stock_qty"]) for r in sorted_rows)
 		total_qty = sum(flt(r["qty"]) for r in sorted_rows)
 		total_picked_qty = sum(flt(r["picked_qty"]) for r in sorted_rows)
 		total_invoices = len(draft_invoices) if inv_names else 0
@@ -461,18 +511,21 @@ class SalesInvoicePickList(Document):
 
 		return {
 			"rows": sorted_rows,
+			"total_stock_qty": total_stock_qty,
 			"total_qty": total_qty,
 			"total_picked_qty": total_picked_qty,
 			"total_invoices": total_invoices,
 			"total_invoice_value": total_invoice_value,
+			"draft_invoices": sorted(draft_invoices),
 		}
 
 	@frappe.whitelist()
 	def get_item_summary_html(self):
-		"""Render an HTML summary card and item-wise 4-column breakdown across saved Sales Invoices."""
+		"""Render an HTML summary card and item-wise 5-column breakdown across saved Sales Invoices."""
 		summary = self.get_item_summary_rows()
 		rows = summary["rows"]
 		total_invoices = summary["total_invoices"]
+		total_stock_qty = summary["total_stock_qty"]
 		total_qty = summary["total_qty"]
 		total_picked = summary["total_picked_qty"]
 
@@ -488,16 +541,27 @@ class SalesInvoicePickList(Document):
 
 		rows_html = []
 		for r in rows:
+			stock_qty = flt(r["stock_qty"])
 			qty = flt(r["qty"])
 			picked = flt(r["picked_qty"])
+			is_shortage = qty > stock_qty or picked > stock_qty
 			is_diff = picked != qty
-			row_cls = " class=\"sipick-summary-row-diff\"" if is_diff else ""
+
+			row_classes = []
+			if is_shortage:
+				row_classes.append("sipick-summary-row-shortage")
+			elif is_diff:
+				row_classes.append("sipick-summary-row-diff")
+			row_cls = f' class="{" ".join(row_classes)}"' if row_classes else ""
+
+			stock_cls = "text-right sipick-stock-shortage" if is_shortage else "text-right"
 			picked_cls = "text-right sipick-qty-diff" if is_diff else "text-right"
 			rows_html.append(
 				f"""
 				<tr{row_cls}>
 					<td><strong>{escape_html(r['item_code'])}</strong></td>
 					<td>{escape_html(r['item_name'])}</td>
+					<td class="{stock_cls}">{frappe.format_value(stock_qty, {'fieldtype': 'Float'})}</td>
 					<td class="text-right">{frappe.format_value(qty, {'fieldtype': 'Float'})}</td>
 					<td class="{picked_cls}">{frappe.format_value(picked, {'fieldtype': 'Float'})}</td>
 				</tr>
@@ -507,7 +571,7 @@ class SalesInvoicePickList(Document):
 		table_body = (
 			"".join(rows_html)
 			if rows_html
-			else f'<tr><td colspan="4" class="text-center text-muted">{escape_html(_("No items built yet."))}</td></tr>'
+			else f'<tr><td colspan="5" class="text-center text-muted">{escape_html(_("No items built yet."))}</td></tr>'
 		)
 		progress_cls = "sipick-progress-bar is-complete" if completion_pct >= 100.0 else "sipick-progress-bar"
 
@@ -521,6 +585,10 @@ class SalesInvoicePickList(Document):
 				<div class="sipick-kpi-card">
 					<div class="sipick-kpi-label">{escape_html(_("Unique Items"))}</div>
 					<div class="sipick-kpi-value">{unique_items}</div>
+				</div>
+				<div class="sipick-kpi-card">
+					<div class="sipick-kpi-label">{escape_html(_("Total Stock Qty"))}</div>
+					<div class="sipick-kpi-value">{frappe.format_value(total_stock_qty, {'fieldtype': 'Float'})}</div>
 				</div>
 				<div class="sipick-kpi-card">
 					<div class="sipick-kpi-label">{escape_html(_("Total Qty"))}</div>
@@ -546,6 +614,7 @@ class SalesInvoicePickList(Document):
 						<tr>
 							<th>{escape_html(_("Item Code"))}</th>
 							<th>{escape_html(_("Item Name"))}</th>
+							<th class="text-right">{escape_html(_("Stock Qty"))}</th>
 							<th class="text-right">{escape_html(_("Qty"))}</th>
 							<th class="text-right">{escape_html(_("Picked Qty"))}</th>
 						</tr>
@@ -557,6 +626,7 @@ class SalesInvoicePickList(Document):
 						<tr>
 							<td><strong>{escape_html(_("Total"))}</strong></td>
 							<td class="text-muted">{escape_html(_("{0} item(s)").format(unique_items))}</td>
+							<td class="text-right"><strong>{frappe.format_value(total_stock_qty, {'fieldtype': 'Float'})}</strong></td>
 							<td class="text-right"><strong>{frappe.format_value(total_qty, {'fieldtype': 'Float'})}</strong></td>
 							<td class="text-right"><strong>{frappe.format_value(total_picked, {'fieldtype': 'Float'})}</strong></td>
 						</tr>

@@ -159,18 +159,22 @@ frappe.ui.form.on("Sales Invoice Pick List Item", {
 		}
 	},
 
+	item_code(frm, cdt, cdn) {
+		sipick_fetch_row_stock_qty(frm, cdt, cdn);
+	},
+
+	warehouse(frm, cdt, cdn) {
+		sipick_fetch_row_stock_qty(frm, cdt, cdn);
+	},
+
 	qty(frm, cdt, cdn) {
 		const row = locals[cdt][cdn];
-		const cf = flt(row.conversion_factor) || 1.0;
-		frappe.model.set_value(cdt, cdn, "stock_qty", flt(row.qty) * cf);
 		frappe.model.set_value(cdt, cdn, "picked_qty", flt(row.qty));
 		sipick_render_summary(frm);
 	},
 
 	conversion_factor(frm, cdt, cdn) {
-		const row = locals[cdt][cdn];
-		const cf = flt(row.conversion_factor) || 1.0;
-		frappe.model.set_value(cdt, cdn, "stock_qty", flt(row.qty) * cf);
+		// Stock Qty displays Bin.actual_qty; conversion_factor does not overwrite it
 	},
 
 	picked_qty(frm, cdt, cdn) {
@@ -202,6 +206,31 @@ frappe.ui.form.on("Sales Invoice Pick List Item", {
 		sipick_render_summary(frm);
 	},
 });
+
+function sipick_fetch_row_stock_qty(frm, cdt, cdn) {
+	const row = locals[cdt] && locals[cdt][cdn];
+	if (!row || !row.item_code) {
+		if (row) {
+			frappe.model.set_value(cdt, cdn, "stock_qty", 0);
+			sipick_render_summary(frm);
+		}
+		return;
+	}
+	frappe.call({
+		method: "dispatching_app.api.get_item_stock_qty",
+		args: {
+			item_code: row.item_code,
+			warehouse: row.warehouse || null,
+			company: frm.doc.company || null,
+		},
+		callback(r) {
+			const current = locals[cdt] && locals[cdt][cdn];
+			if (!current) return;
+			frappe.model.set_value(cdt, cdn, "stock_qty", flt(r.message));
+			sipick_render_summary(frm);
+		},
+	});
+}
 
 function sipick_configure_items_grid(frm) {
 	if (frm._items_grid_configured) {
@@ -696,7 +725,7 @@ function sipick_build_items_summary(frm) {
 							uom: row.uom || "",
 							stock_uom: row.stock_uom || "",
 							conversion_factor: flt(row.conversion_factor) || 1.0,
-							stock_qty: flt(row.stock_qty) || qty * (flt(row.conversion_factor) || 1.0),
+							stock_qty: flt(row.stock_qty),
 							picked: qty > 0 && picked_qty >= qty ? 1 : 0,
 							batch_no: row.batch_no || "",
 							serial_no: row.serial_no || "",
@@ -818,13 +847,20 @@ function sipick_render_summary(frm) {
 			summary_map.set(code, {
 				item_code: code,
 				item_name: item.item_name || "",
+				stock_qty: 0,
 				qty: 0,
 				picked_qty: 0,
+				_seen_warehouses: new Set(),
 			});
 		}
 		const bucket = summary_map.get(code);
 		if (!bucket.item_name && item.item_name) {
 			bucket.item_name = item.item_name;
+		}
+		const wh_key = item.warehouse || "__ALL__";
+		if (!bucket._seen_warehouses.has(wh_key)) {
+			bucket._seen_warehouses.add(wh_key);
+			bucket.stock_qty += flt(item.stock_qty);
 		}
 		bucket.qty += flt(item.qty);
 		bucket.picked_qty += flt(item.picked_qty);
@@ -841,21 +877,33 @@ function sipick_render_summary(frm) {
 	});
 
 	const unique_items = summary_rows.length;
+	const total_stock_qty = summary_rows.reduce((acc, r) => acc + flt(r.stock_qty), 0);
 	const total_qty = summary_rows.reduce((acc, r) => acc + flt(r.qty), 0);
 	const total_picked = summary_rows.reduce((acc, r) => acc + flt(r.picked_qty), 0);
 	const pct = total_qty > 0 ? Math.min(100, (total_picked / total_qty) * 100) : 0;
 
 	const rows_html = summary_rows
 		.map((bucket) => {
+			const stock_qty = flt(bucket.stock_qty);
 			const qty = flt(bucket.qty);
 			const picked = flt(bucket.picked_qty);
+			const is_shortage = qty > stock_qty || picked > stock_qty;
 			const is_diff = picked !== qty;
-			const row_cls = is_diff ? ' class="sipick-summary-row-diff"' : "";
+
+			const row_classes = [];
+			if (is_shortage) {
+				row_classes.push("sipick-summary-row-shortage");
+			} else if (is_diff) {
+				row_classes.push("sipick-summary-row-diff");
+			}
+			const row_cls = row_classes.length ? ` class="${row_classes.join(" ")}"` : "";
+			const stock_cls = is_shortage ? "text-right sipick-stock-shortage" : "text-right";
 			const picked_cls = is_diff ? "text-right sipick-qty-diff" : "text-right";
 			return `
 				<tr${row_cls}>
 					<td><strong>${frappe.utils.escape_html(bucket.item_code)}</strong></td>
 					<td>${frappe.utils.escape_html(bucket.item_name)}</td>
+					<td class="${stock_cls}">${sipick_format_qty(stock_qty)}</td>
 					<td class="text-right">${sipick_format_qty(qty)}</td>
 					<td class="${picked_cls}">${sipick_format_qty(picked)}</td>
 				</tr>
@@ -865,7 +913,7 @@ function sipick_render_summary(frm) {
 
 	const body =
 		rows_html ||
-		`<tr><td colspan="4" class="text-center text-muted">${__(
+		`<tr><td colspan="5" class="text-center text-muted">${__(
 			"No items built yet."
 		)}</td></tr>`;
 
@@ -879,6 +927,10 @@ function sipick_render_summary(frm) {
 				<div class="sipick-kpi-card">
 					<div class="sipick-kpi-label">${__("Unique Items")}</div>
 					<div class="sipick-kpi-value">${unique_items}</div>
+				</div>
+				<div class="sipick-kpi-card">
+					<div class="sipick-kpi-label">${__("Total Stock Qty")}</div>
+					<div class="sipick-kpi-value">${sipick_format_qty(total_stock_qty)}</div>
 				</div>
 				<div class="sipick-kpi-card">
 					<div class="sipick-kpi-label">${__("Total Qty")}</div>
@@ -904,6 +956,7 @@ function sipick_render_summary(frm) {
 						<tr>
 							<th>${__("Item Code")}</th>
 							<th>${__("Item Name")}</th>
+							<th class="text-right">${__("Stock Qty")}</th>
 							<th class="text-right">${__("Qty")}</th>
 							<th class="text-right">${__("Picked Qty")}</th>
 						</tr>
@@ -913,6 +966,7 @@ function sipick_render_summary(frm) {
 						<tr>
 							<td><strong>${__("Total")}</strong></td>
 							<td class="text-muted">${__("{0} item(s)", [unique_items])}</td>
+							<td class="text-right"><strong>${sipick_format_qty(total_stock_qty)}</strong></td>
 							<td class="text-right"><strong>${sipick_format_qty(total_qty)}</strong></td>
 							<td class="text-right"><strong>${sipick_format_qty(total_picked)}</strong></td>
 						</tr>
@@ -928,6 +982,7 @@ const SIPICK_FILTERABLE_COLUMNS = [
 	{ fieldname: "item_name", label: __("Item Name"), numeric: false },
 	{ fieldname: "sales_invoice", label: __("Sales Invoice"), numeric: false },
 	{ fieldname: "customer_name", label: __("Customer Name"), numeric: false },
+	{ fieldname: "stock_qty", label: __("Stock Qty"), numeric: true },
 	{ fieldname: "qty", label: __("Qty"), numeric: true },
 	{ fieldname: "picked_qty", label: __("Picked Qty"), numeric: true },
 ];

@@ -386,3 +386,55 @@ def resolve_barcode(barcode):
 		}
 
 	return None
+
+
+def get_bin_stock_qty_map(item_codes, company=None):
+	"""Return available Bin.actual_qty mapped by (item_code, warehouse) and summed by item_code."""
+	codes = list(dict.fromkeys([c for c in (item_codes or []) if c]))
+	if not codes:
+		return {"by_item_warehouse": {}, "by_item_company": {}}
+
+	conditions = ["b.item_code IN %(item_codes)s"]
+	params = {"item_codes": tuple(codes)}
+	if company:
+		conditions.append("w.company = %(company)s")
+		params["company"] = company
+
+	where_clause = " AND ".join(conditions)
+	rows = frappe.db.sql(
+		f"""
+		SELECT
+			b.item_code,
+			b.warehouse,
+			COALESCE(b.actual_qty, 0) AS actual_qty
+		FROM `tabBin` b
+		INNER JOIN `tabWarehouse` w ON w.name = b.warehouse
+		WHERE {where_clause}
+		""",
+		params,
+		as_dict=True,
+	)
+
+	by_item_warehouse = {}
+	by_item_company = {}
+	for row in rows:
+		qty = flt(row.actual_qty)
+		by_item_warehouse[(row.item_code, row.warehouse)] = qty
+		by_item_company[row.item_code] = by_item_company.get(row.item_code, 0.0) + qty
+
+	return {
+		"by_item_warehouse": by_item_warehouse,
+		"by_item_company": by_item_company,
+	}
+
+
+@frappe.whitelist()
+def get_item_stock_qty(item_code, warehouse=None, company=None):
+	"""Return current Bin.actual_qty for an item/warehouse (or across company warehouses)."""
+	if not item_code:
+		return 0.0
+
+	stock_map = get_bin_stock_qty_map([item_code], company=company)
+	if warehouse:
+		return flt(stock_map["by_item_warehouse"].get((item_code, warehouse), 0.0))
+	return flt(stock_map["by_item_company"].get(item_code, 0.0))

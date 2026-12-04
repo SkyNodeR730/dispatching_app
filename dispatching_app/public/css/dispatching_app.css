@@ -121,6 +121,15 @@
 	color: #b45309;
 }
 
+.sipick-summary-table tbody tr.sipick-summary-row-shortage {
+	background-color: #fef2f2;
+}
+
+.sipick-stock-shortage {
+	font-weight: 700;
+	color: #b91c1c;
+}
+
 .sipick-summary-table tfoot td {
 	background: var(--subtle-fg, #f4f5f7);
 	border-top: 2px solid var(--border-color, #d1d8dd);
