@@ -375,6 +375,16 @@ class TestSalesInvoicePickList(FrappeTestCase):
 		self.assertIsInstance(summary["driver_names"], list)
 		self.assertIsInstance(summary["driver_mobiles"], list)
 
+		bill = summary["bill_summary"]
+		self.assertEqual(bill["total_invoices"], 2)
+		self.assertEqual([r["sales_invoice"] for r in bill["rows"]], [si1.name, si2.name])
+		self.assertEqual(bill["total_invoice_stock_qty"], 14)
+		self.assertEqual(bill["total_bill_amount"], si1.grand_total + si2.grand_total)
+		self.assertIn("driver_name", bill)
+		self.assertIn("driver_mobile", bill)
+		self.assertIn("posting_date", bill)
+		self.assertTrue(bill["printed_on"])
+
 		html = pick.get_item_summary_html()
 		for expected_header in (
 			"Sr#",
@@ -415,10 +425,21 @@ class TestSalesInvoicePickList(FrappeTestCase):
 		self.assertEqual(si.grand_total, 300)
 
 		combined_html = get_combined_picklist_html(pick.name)
-		self.assertIn("Sr#", combined_html)
-		self.assertIn("Generated On", combined_html)
-		self.assertIn("sipick-page-break", combined_html)
-		self.assertIn(si.name, combined_html)
+		for expected_text in (
+			"Sr#",
+			"Generated On",
+			"Bill Summary",
+			"Driver Mobile Number",
+			"Print Date & Time",
+			"Invoice Stock Qty",
+			"Invoice Bill",
+			"Total Invoices",
+			"Total Stock in Invoices",
+			"Total Amount",
+			"sipick-page-break",
+			si.name,
+		):
+			self.assertIn(expected_text, combined_html)
 
 		# Cancelling pick list stays safe even after invoice is submitted
 		pick.cancel()

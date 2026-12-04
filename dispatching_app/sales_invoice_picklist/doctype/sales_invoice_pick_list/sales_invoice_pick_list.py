@@ -796,6 +796,135 @@ class SalesInvoicePickList(Document):
 			"driver_mobile": ", ".join(driver_mobiles),
 		}
 
+	def get_bill_summary_rows(self, related_invoices=None, driver_info=None, generated_on=None):
+		"""Return Bill Summary rows & totals for non-cancelled related Sales Invoices
+		(strictly draft docstatus = 0 on draft Pick Lists, or [0, 1] when submitted).
+		"""
+		printed_on = generated_on or format_datetime(now_datetime(), "dd-MM-yyyy HH:mm:ss")
+		allowed_docstatuses = [0, 1] if self.docstatus == 1 else [0]
+
+		if related_invoices is None:
+			ordered_inv_names = []
+			seen_inv = set()
+			for r in list(self.source_invoices or []) + list(self.items or []):
+				if r.sales_invoice and r.sales_invoice not in seen_inv:
+					seen_inv.add(r.sales_invoice)
+					ordered_inv_names.append(r.sales_invoice)
+			valid_set = set()
+			if ordered_inv_names:
+				for row in frappe.get_all(
+					"Sales Invoice",
+					filters={
+						"name": ["in", ordered_inv_names],
+						"docstatus": ["in", allowed_docstatuses],
+					},
+					fields=["name"],
+				):
+					valid_set.add(row.name)
+			related_invoices = [name for name in ordered_inv_names if name in valid_set]
+
+		if driver_info is None:
+			driver_info = self._get_related_invoice_driver_info(related_invoices)
+
+		company_currency = (
+			frappe.get_cached_value("Company", self.company, "default_currency")
+			if self.company
+			else None
+		) or frappe.defaults.get_global_default("currency")
+
+		if not related_invoices:
+			return {
+				"rows": [],
+				"total_invoices": 0,
+				"total_invoice_stock_qty": 0.0,
+				"total_bill_amount": 0.0,
+				"currency": company_currency,
+				"driver_name": driver_info.get("driver_name") or "",
+				"driver_mobile": driver_info.get("driver_mobile") or "",
+				"posting_date": self.posting_date,
+				"printed_on": printed_on,
+			}
+
+		si_meta = frappe.get_meta("Sales Invoice")
+		si_fields = ["name", "customer", "customer_name", "posting_date", "currency", "grand_total", "net_total"]
+		if si_meta.has_field("rounded_total"):
+			si_fields.append("rounded_total")
+		if si_meta.has_field("disable_rounded_total"):
+			si_fields.append("disable_rounded_total")
+
+		inv_rows = frappe.get_all(
+			"Sales Invoice",
+			filters={
+				"name": ["in", related_invoices],
+				"docstatus": ["in", allowed_docstatuses],
+			},
+			fields=si_fields,
+		)
+		inv_by_name = {r.name: r for r in inv_rows}
+
+		stock_qty_rows = frappe.db.sql(
+			"""
+			SELECT
+				sii.parent AS sales_invoice,
+				SUM(COALESCE(sii.stock_qty, sii.qty * COALESCE(NULLIF(sii.conversion_factor, 0), 1), sii.qty, 0)) AS invoice_stock_qty
+			FROM `tabSales Invoice Item` sii
+			INNER JOIN `tabSales Invoice` si ON si.name = sii.parent
+			WHERE si.name IN %(invoice_names)s
+				AND si.docstatus IN %(allowed_docstatuses)s
+			GROUP BY sii.parent
+			""",
+			{
+				"invoice_names": tuple(related_invoices),
+				"allowed_docstatuses": tuple(allowed_docstatuses),
+			},
+			as_dict=True,
+		)
+		stock_qty_by_inv = {r.sales_invoice: flt(r.invoice_stock_qty) for r in stock_qty_rows}
+
+		rows = []
+		currencies = []
+		for inv_name in related_invoices:
+			inv = inv_by_name.get(inv_name)
+			if not inv:
+				continue
+			use_rounded = (
+				not cint(inv.get("disable_rounded_total"))
+				and flt(inv.get("rounded_total")) != 0
+			)
+			invoice_bill = flt(inv.get("rounded_total")) if use_rounded else flt(inv.get("grand_total"))
+			inv_currency = inv.get("currency") or company_currency
+			if inv_currency and inv_currency not in currencies:
+				currencies.append(inv_currency)
+
+			rows.append(
+				{
+					"sales_invoice": inv.name,
+					"customer": inv.customer or "",
+					"customer_name": inv.customer_name or inv.customer or "",
+					"posting_date": inv.posting_date,
+					"currency": inv_currency,
+					"invoice_stock_qty": flt(stock_qty_by_inv.get(inv.name, 0.0)),
+					"invoice_bill": invoice_bill,
+				}
+			)
+
+		total_invoices = len(rows)
+		total_invoice_stock_qty = sum(flt(r["invoice_stock_qty"]) for r in rows)
+		total_bill_amount = sum(flt(r["invoice_bill"]) for r in rows)
+		summary_currency = currencies[0] if len(currencies) == 1 else company_currency
+
+		return {
+			"rows": rows,
+			"total_invoices": total_invoices,
+			"total_invoice_stock_qty": total_invoice_stock_qty,
+			"total_bill_amount": total_bill_amount,
+			"currency": summary_currency,
+			"driver_name": driver_info.get("driver_name") or "",
+			"driver_mobile": driver_info.get("driver_mobile") or "",
+			"posting_date": self.posting_date,
+			"printed_on": printed_on,
+		}
+
 	def get_item_summary_rows(self):
 		"""Aggregate items by item_code across loaded saved (docstatus = 0) Sales Invoices
 		(or submitted invoices when this Pick List itself is already submitted).
@@ -887,6 +1016,11 @@ class SalesInvoicePickList(Document):
 			flt(r.grand_total) for r in source_rows if not ordered_inv_names or r.sales_invoice in valid_invoices
 		)
 		driver_info = self._get_related_invoice_driver_info(related_invoices)
+		bill_summary = self.get_bill_summary_rows(
+			related_invoices=related_invoices,
+			driver_info=driver_info,
+			generated_on=generated_on,
+		)
 
 		return {
 			"rows": sorted_rows,
@@ -901,6 +1035,7 @@ class SalesInvoicePickList(Document):
 			"driver_mobiles": driver_info["driver_mobiles"],
 			"driver_name": driver_info["driver_name"],
 			"driver_mobile": driver_info["driver_mobile"],
+			"bill_summary": bill_summary,
 			"generated_on": generated_on,
 		}
 
