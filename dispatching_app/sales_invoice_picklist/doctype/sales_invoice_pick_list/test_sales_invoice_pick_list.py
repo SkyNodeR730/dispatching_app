@@ -197,3 +197,71 @@ class TestSalesInvoicePickList(FrappeTestCase):
 		pick.reload()
 		self.assertEqual(pick.items[0].picked_qty, 2)
 		self.assertEqual(pick.items[1].picked_qty, 6)
+
+	def test_item_first_sorting_groups_same_item_across_draft_invoices(self):
+		def _make_multi_item_si(qty1, qty2):
+			si = frappe.get_doc(
+				{
+					"doctype": "Sales Invoice",
+					"customer": "_Test Customer",
+					"company": "_Test Company",
+					"currency": "INR",
+					"conversion_rate": 1,
+					"selling_price_list": "_Test Price List",
+					"price_list_currency": "INR",
+					"plc_conversion_rate": 1,
+					"items": [
+						{
+							"item_code": "_Test Item 2",
+							"qty": qty2,
+							"rate": 50,
+							"warehouse": "_Test Warehouse - _TC",
+						},
+						{
+							"item_code": "_Test Item",
+							"qty": qty1,
+							"rate": 100,
+							"warehouse": "_Test Warehouse - _TC",
+						},
+					],
+				}
+			)
+			si.insert()
+			return si
+
+		si1 = _make_multi_item_si(2, 3)
+		si2 = _make_multi_item_si(4, 5)
+
+		pick = frappe.get_doc(
+			{
+				"doctype": "Sales Invoice Pick List",
+				"company": "_Test Company",
+				"group_same_items": 0,
+				"source_invoices": [
+					{"sales_invoice": si1.name},
+					{"sales_invoice": si2.name},
+				],
+			}
+		)
+		pick.build_items_summary()
+		self.assertEqual(
+			[row.item_code for row in pick.items],
+			["_Test Item", "_Test Item", "_Test Item 2", "_Test Item 2"],
+		)
+		self.assertEqual([row.sales_invoice for row in pick.items[:2]], [si1.name, si2.name])
+		self.assertTrue(all(row.item_name for row in pick.items))
+		self.assertTrue(all(row.customer_name for row in pick.items))
+
+		# Verify item-wise summary aggregation and discrepancy highlighting
+		pick.items[0].picked_qty = 1  # _Test Item: total qty=6, total picked=5
+		summary = pick.get_item_summary_rows()
+		self.assertEqual(len(summary["rows"]), 2)
+		self.assertEqual(summary["rows"][0]["item_code"], "_Test Item")
+		self.assertEqual(summary["rows"][0]["qty"], 6)
+		self.assertEqual(summary["rows"][0]["picked_qty"], 5)
+		self.assertEqual(summary["total_qty"], 14)
+		self.assertEqual(summary["total_picked_qty"], 13)
+
+		html = pick.get_item_summary_html()
+		for expected_header in ("Item Code", "Item Name", "Qty", "Picked Qty", "Total", "sipick-summary-row-diff"):
+			self.assertIn(expected_header, html)

@@ -33,6 +33,8 @@ frappe.ui.form.on("Sales Invoice Pick List", {
 
 	refresh(frm) {
 		sipick_configure_items_grid(frm);
+		sipick_setup_column_filters(frm);
+		sipick_apply_column_filters(frm);
 		sipick_render_summary(frm);
 
 		if (frm.doc.docstatus === 0) {
@@ -56,6 +58,10 @@ frappe.ui.form.on("Sales Invoice Pick List", {
 				__("Actions")
 			);
 		}
+	},
+
+	after_save(frm) {
+		sipick_render_summary(frm);
 	},
 
 	company(frm) {
@@ -192,6 +198,7 @@ frappe.ui.form.on("Sales Invoice Pick List Item", {
 	},
 
 	items_remove(frm) {
+		sipick_apply_column_filters(frm);
 		sipick_render_summary(frm);
 	},
 });
@@ -699,6 +706,8 @@ function sipick_build_items_summary(frm) {
 						});
 					});
 					frm.refresh_field("items");
+					sipick_decorate_column_headers(frm);
+					sipick_apply_column_filters(frm);
 					frm.dirty();
 					if (r.message.item_summary_html) {
 						frm.fields_dict.item_summary_html.$wrapper.html(r.message.item_summary_html);
@@ -766,14 +775,17 @@ function sipick_open_qty_editor(frm) {
 	}
 }
 
+function sipick_format_qty(val) {
+	const num = flt(val);
+	if (typeof frappe.format === "function") {
+		return frappe.format(num, { fieldtype: "Float" });
+	}
+	return String(flt(num, 3));
+}
+
 function sipick_render_summary(frm) {
 	const wrapper = frm.fields_dict.item_summary_html && frm.fields_dict.item_summary_html.$wrapper;
 	if (!wrapper) {
-		return;
-	}
-
-	if (!frm.is_dirty() && frm.doc.__onload && frm.doc.__onload.item_summary_html) {
-		wrapper.html(frm.doc.__onload.item_summary_html);
 		return;
 	}
 
@@ -794,76 +806,58 @@ function sipick_render_summary(frm) {
 		...items.map((r) => r.sales_invoice).filter(Boolean),
 	]);
 	const invoice_count = invoice_set.size;
-	const sku_count = new Set(items.map((r) => r.item_code).filter(Boolean)).size;
-	const total_qty = items.reduce((acc, r) => acc + flt(r.qty), 0);
-	const total_picked = items.reduce((acc, r) => acc + flt(r.picked_qty), 0);
-	const pct = total_qty > 0 ? Math.min(100, (total_picked / total_qty) * 100) : 0;
-	const total_value = sources.reduce((acc, r) => acc + flt(r.grand_total), 0);
 
-	// Aggregate by (item_code, uom) for the consolidated Item Summary table
+	// Group strictly by item_code across all loaded saved Sales Invoices
 	const summary_map = new Map();
 	items.forEach((item) => {
-		const uom = item.uom || item.stock_uom || "";
-		const key = `${item.item_code || ""}::${uom}`;
-		if (!summary_map.has(key)) {
-			summary_map.set(key, {
-				item_code: item.item_code || "",
+		const code = item.item_code || "";
+		if (!code) {
+			return;
+		}
+		if (!summary_map.has(code)) {
+			summary_map.set(code, {
+				item_code: code,
 				item_name: item.item_name || "",
-				warehouse: item.warehouse || "",
-				uom,
 				qty: 0,
 				picked_qty: 0,
-				invoices: [],
 			});
 		}
-		const bucket = summary_map.get(key);
+		const bucket = summary_map.get(code);
+		if (!bucket.item_name && item.item_name) {
+			bucket.item_name = item.item_name;
+		}
 		bucket.qty += flt(item.qty);
 		bucket.picked_qty += flt(item.picked_qty);
-		if (item.warehouse && !bucket.warehouse.includes(item.warehouse)) {
-			bucket.warehouse = bucket.warehouse
-				? `${bucket.warehouse}, ${item.warehouse}`
-				: item.warehouse;
-		}
-		const refs = item.source_invoice_refs || item.sales_invoice || "";
-		refs
-			.split(",")
-			.map((x) => x.trim())
-			.filter(Boolean)
-			.forEach((ref) => {
-				if (!bucket.invoices.includes(ref)) {
-					bucket.invoices.push(ref);
-				}
-			});
 	});
 
-	const rows_html = Array.from(summary_map.values())
-		.map((bucket, index) => {
+	const summary_rows = Array.from(summary_map.values()).sort((a, b) => {
+		const code_cmp = (a.item_code || "").localeCompare(b.item_code || "", undefined, {
+			sensitivity: "base",
+		});
+		if (code_cmp !== 0) return code_cmp;
+		return (a.item_name || "").localeCompare(b.item_name || "", undefined, {
+			sensitivity: "base",
+		});
+	});
+
+	const unique_items = summary_rows.length;
+	const total_qty = summary_rows.reduce((acc, r) => acc + flt(r.qty), 0);
+	const total_picked = summary_rows.reduce((acc, r) => acc + flt(r.picked_qty), 0);
+	const pct = total_qty > 0 ? Math.min(100, (total_picked / total_qty) * 100) : 0;
+
+	const rows_html = summary_rows
+		.map((bucket) => {
 			const qty = flt(bucket.qty);
 			const picked = flt(bucket.picked_qty);
-			const remaining = Math.max(0, qty - picked);
-			let badge_cls = "sipick-badge sipick-badge-pending";
-			let badge_text = __("Pending");
-			if (qty > 0 && picked >= qty) {
-				badge_cls = "sipick-badge sipick-badge-complete";
-				badge_text = __("Picked");
-			} else if (picked > 0) {
-				badge_cls = "sipick-badge sipick-badge-partial";
-				badge_text = __("Partial");
-			}
-			const refs = bucket.invoices.join(", ");
+			const is_diff = picked !== qty;
+			const row_cls = is_diff ? ' class="sipick-summary-row-diff"' : "";
+			const picked_cls = is_diff ? "text-right sipick-qty-diff" : "text-right";
 			return `
-				<tr>
-					<td>${index + 1}</td>
-					<td><strong>${frappe.utils.escape_html(bucket.item_code)}</strong><br>
-						<span class="text-muted small">${frappe.utils.escape_html(bucket.item_name)}</span>
-					</td>
-					<td>${frappe.utils.escape_html(bucket.warehouse || "-")}</td>
-					<td>${frappe.utils.escape_html(bucket.uom || "-")}</td>
-					<td class="text-right">${flt(qty, 3)}</td>
-					<td class="text-right">${flt(picked, 3)}</td>
-					<td class="text-right">${flt(remaining, 3)}</td>
-					<td><span class="small text-muted">${frappe.utils.escape_html(refs)}</span></td>
-					<td><span class="${badge_cls}">${badge_text}</span></td>
+				<tr${row_cls}>
+					<td><strong>${frappe.utils.escape_html(bucket.item_code)}</strong></td>
+					<td>${frappe.utils.escape_html(bucket.item_name)}</td>
+					<td class="text-right">${sipick_format_qty(qty)}</td>
+					<td class="${picked_cls}">${sipick_format_qty(picked)}</td>
 				</tr>
 			`;
 		})
@@ -871,8 +865,8 @@ function sipick_render_summary(frm) {
 
 	const body =
 		rows_html ||
-		`<tr><td colspan="9" class="text-center text-muted">${__(
-			"No items built yet. Click Build Items Summary."
+		`<tr><td colspan="4" class="text-center text-muted">${__(
+			"No items built yet."
 		)}</td></tr>`;
 
 	wrapper.html(`
@@ -883,20 +877,16 @@ function sipick_render_summary(frm) {
 					<div class="sipick-kpi-value">${invoice_count}</div>
 				</div>
 				<div class="sipick-kpi-card">
-					<div class="sipick-kpi-label">${__("Unique SKUs")}</div>
-					<div class="sipick-kpi-value">${sku_count}</div>
+					<div class="sipick-kpi-label">${__("Unique Items")}</div>
+					<div class="sipick-kpi-value">${unique_items}</div>
 				</div>
 				<div class="sipick-kpi-card">
-					<div class="sipick-kpi-label">${__("Total Required Qty")}</div>
-					<div class="sipick-kpi-value">${flt(total_qty, 3)}</div>
+					<div class="sipick-kpi-label">${__("Total Qty")}</div>
+					<div class="sipick-kpi-value">${sipick_format_qty(total_qty)}</div>
 				</div>
 				<div class="sipick-kpi-card">
 					<div class="sipick-kpi-label">${__("Total Picked Qty")}</div>
-					<div class="sipick-kpi-value">${flt(total_picked, 3)}</div>
-				</div>
-				<div class="sipick-kpi-card">
-					<div class="sipick-kpi-label">${__("Draft Invoices Value")}</div>
-					<div class="sipick-kpi-value">${format_currency(total_value)}</div>
+					<div class="sipick-kpi-value">${sipick_format_qty(total_picked)}</div>
 				</div>
 			</div>
 			<div class="sipick-progress-wrap">
@@ -912,20 +902,398 @@ function sipick_render_summary(frm) {
 				<table class="sipick-summary-table">
 					<thead>
 						<tr>
-							<th>#</th>
-							<th>${__("Item")}</th>
-							<th>${__("Warehouse")}</th>
-							<th>${__("UOM")}</th>
-							<th class="text-right">${__("Required Qty")}</th>
+							<th>${__("Item Code")}</th>
+							<th>${__("Item Name")}</th>
+							<th class="text-right">${__("Qty")}</th>
 							<th class="text-right">${__("Picked Qty")}</th>
-							<th class="text-right">${__("Remaining")}</th>
-							<th>${__("Saved Sales Invoices")}</th>
-							<th>${__("Status")}</th>
 						</tr>
 					</thead>
 					<tbody>${body}</tbody>
+					<tfoot>
+						<tr>
+							<td><strong>${__("Total")}</strong></td>
+							<td class="text-muted">${__("{0} item(s)", [unique_items])}</td>
+							<td class="text-right"><strong>${sipick_format_qty(total_qty)}</strong></td>
+							<td class="text-right"><strong>${sipick_format_qty(total_picked)}</strong></td>
+						</tr>
+					</tfoot>
 				</table>
 			</div>
 		</div>
 	`);
+}
+
+const SIPICK_FILTERABLE_COLUMNS = [
+	{ fieldname: "item_code", label: __("Item"), numeric: false },
+	{ fieldname: "item_name", label: __("Item Name"), numeric: false },
+	{ fieldname: "sales_invoice", label: __("Sales Invoice"), numeric: false },
+	{ fieldname: "customer_name", label: __("Customer Name"), numeric: false },
+	{ fieldname: "qty", label: __("Qty"), numeric: true },
+	{ fieldname: "picked_qty", label: __("Picked Qty"), numeric: true },
+];
+
+function sipick_get_col_value_str(doc, fieldname, numeric) {
+	if (!doc) return "";
+	if (numeric) {
+		return String(flt(doc[fieldname]));
+	}
+	return String(doc[fieldname] || "").trim();
+}
+
+function sipick_close_col_popover() {
+	$(".sipick-col-popover").remove();
+	$(document).off(".sipickColPopover");
+}
+
+function sipick_setup_column_filters(frm) {
+	frm._item_col_filters = frm._item_col_filters || {};
+	const field_wrapper = frm.fields_dict.items && frm.fields_dict.items.$wrapper;
+	if (!field_wrapper) {
+		return;
+	}
+
+	const allowed = new Set(SIPICK_FILTERABLE_COLUMNS.map((c) => c.fieldname));
+
+	field_wrapper
+		.off("click.sipickColFilter")
+		.on("click.sipickColFilter", ".grid-heading-row .grid-static-col[data-fieldname]", function (e) {
+			if (
+				$(e.target).is(".ui-resizable-handle") ||
+				$(e.target).closest(".grid-row-check").length
+			) {
+				return;
+			}
+			const fieldname = $(this).attr("data-fieldname");
+			if (!allowed.has(fieldname)) {
+				return;
+			}
+			e.preventDefault();
+			e.stopPropagation();
+			sipick_open_col_popover(frm, fieldname, $(this));
+		});
+
+	sipick_decorate_column_headers(frm);
+}
+
+function sipick_decorate_column_headers(frm) {
+	const field_wrapper = frm.fields_dict.items && frm.fields_dict.items.$wrapper;
+	if (!field_wrapper) {
+		return;
+	}
+	const filters = frm._item_col_filters || {};
+	const allowed = new Set(SIPICK_FILTERABLE_COLUMNS.map((c) => c.fieldname));
+
+	field_wrapper.find(".grid-heading-row .grid-static-col[data-fieldname]").each(function () {
+		const $col = $(this);
+		const fieldname = $col.attr("data-fieldname");
+		if (!allowed.has(fieldname)) {
+			return;
+		}
+		$col.addClass("sipick-col-header-clickable");
+		const state = filters[fieldname];
+		const is_active = Boolean(
+			state && ((state.selected && state.selected.size > 0) || (state.search && state.search.trim()))
+		);
+		$col.toggleClass("sipick-col-filtered", is_active);
+
+		let $icon = $col.find(".sipick-col-filter-icon");
+		if (!$icon.length) {
+			const $target = $col.find(".static-area").length ? $col.find(".static-area") : $col;
+			$icon = $(
+				'<span class="sipick-col-filter-icon" title="' +
+					frappe.utils.escape_html(__("Click to filter")) +
+					'">&#9662;</span>'
+			);
+			$target.append($icon);
+		}
+	});
+}
+
+function sipick_open_col_popover(frm, fieldname, $header_el) {
+	const existing_for = $(".sipick-col-popover").attr("data-fieldname");
+	sipick_close_col_popover();
+	if (existing_for === fieldname) {
+		return;
+	}
+
+	const col_meta = SIPICK_FILTERABLE_COLUMNS.find((c) => c.fieldname === fieldname);
+	if (!col_meta) return;
+
+	frm._item_col_filters = frm._item_col_filters || {};
+	if (!frm._item_col_filters[fieldname]) {
+		frm._item_col_filters[fieldname] = { search: "", selected: new Set() };
+	}
+	const state = frm._item_col_filters[fieldname];
+
+	// Collect distinct values across frm.doc.items
+	const counts = new Map();
+	(frm.doc.items || []).forEach((doc) => {
+		const val = sipick_get_col_value_str(doc, fieldname, col_meta.numeric);
+		counts.set(val, (counts.get(val) || 0) + 1);
+	});
+
+	const distinct_vals = Array.from(counts.keys()).sort((a, b) => {
+		if (col_meta.numeric) {
+			return flt(a) - flt(b);
+		}
+		return a.localeCompare(b, undefined, { sensitivity: "base" });
+	});
+
+	const $popover = $(`
+		<div class="sipick-col-popover" data-fieldname="${frappe.utils.escape_html(fieldname)}">
+			<div class="sipick-col-popover-head">
+				<span><strong>${frappe.utils.escape_html(col_meta.label)}</strong></span>
+				<button type="button" class="btn btn-xs btn-link sipick-col-clear-btn">${__(
+					"Clear"
+				)}</button>
+			</div>
+			<div class="sipick-col-popover-search">
+				<input type="text" class="form-control input-xs sipick-col-search-input"
+					value="${frappe.utils.escape_html(state.search || "")}"
+					placeholder="${frappe.utils.escape_html(__("Search {0}...", [col_meta.label]))}" />
+			</div>
+			<div class="sipick-col-popover-list"></div>
+			<div class="sipick-col-popover-foot">
+				<button type="button" class="btn btn-xs btn-default sipick-col-select-matching">${__(
+					"Select Matching"
+				)}</button>
+				<button type="button" class="btn btn-xs btn-primary sipick-col-done-btn">${__(
+					"Done"
+				)}</button>
+			</div>
+		</div>
+	`);
+
+	const render_list = () => {
+		const term = (state.search || "").trim().toLowerCase();
+		const matching = distinct_vals.filter((v) =>
+			!term ? true : (v || "(empty)").toLowerCase().includes(term)
+		);
+		const $list = $popover.find(".sipick-col-popover-list");
+
+		if (!matching.length) {
+			$list.html(
+				`<div class="sipick-col-popover-empty">${__("No matching values")}</div>`
+			);
+			return;
+		}
+
+		const items_html = matching
+			.map((val) => {
+				const checked = state.selected.has(val) ? "checked" : "";
+				const display = val !== "" ? frappe.utils.escape_html(val) : `<em>${__("(Empty)")}</em>`;
+				const count = counts.get(val) || 0;
+				return `
+				<label class="sipick-col-popover-item">
+					<input type="checkbox" class="sipick-col-val-check" data-val="${frappe.utils.escape_html(
+						val
+					)}" ${checked} />
+					<span class="sipick-col-val-text">${display}</span>
+					<span class="sipick-col-val-count">${count}</span>
+				</label>`;
+			})
+			.join("");
+
+		$list.html(items_html);
+
+		$list.find(".sipick-col-val-check").on("change", function () {
+			const val = $(this).attr("data-val");
+			if (this.checked) {
+				state.selected.add(val);
+			} else {
+				state.selected.delete(val);
+			}
+			sipick_apply_column_filters(frm);
+		});
+	};
+
+	$("body").append($popover);
+	const rect = $header_el[0].getBoundingClientRect();
+	const pop_width = 250;
+	const left = Math.max(
+		8,
+		Math.min(rect.left + window.scrollX, window.innerWidth + window.scrollX - pop_width - 12)
+	);
+	const top = rect.bottom + window.scrollY + 4;
+	$popover.css({ top: `${top}px`, left: `${left}px`, width: `${pop_width}px` });
+
+	render_list();
+
+	const $input = $popover.find(".sipick-col-search-input");
+	$input.focus();
+
+	$input.on("input", function () {
+		state.search = $(this).val() || "";
+		render_list();
+		sipick_apply_column_filters(frm);
+	});
+
+	$input.on("keydown", function (e) {
+		if (e.key === "Enter") {
+			e.preventDefault();
+			const term = (state.search || "").trim().toLowerCase();
+			if (term) {
+				const matching = distinct_vals.filter((v) =>
+					(v || "").toLowerCase().includes(term)
+				);
+				state.selected = new Set(matching);
+				sipick_apply_column_filters(frm);
+			}
+			sipick_close_col_popover();
+		} else if (e.key === "Escape") {
+			sipick_close_col_popover();
+		}
+	});
+
+	$popover.find(".sipick-col-select-matching").on("click", () => {
+		const term = (state.search || "").trim().toLowerCase();
+		const matching = distinct_vals.filter((v) =>
+			!term ? true : (v || "").toLowerCase().includes(term)
+		);
+		matching.forEach((v) => state.selected.add(v));
+		render_list();
+		sipick_apply_column_filters(frm);
+	});
+
+	$popover.find(".sipick-col-clear-btn").on("click", () => {
+		state.search = "";
+		state.selected.clear();
+		$input.val("");
+		render_list();
+		sipick_apply_column_filters(frm);
+	});
+
+	$popover.find(".sipick-col-done-btn").on("click", () => {
+		sipick_close_col_popover();
+	});
+
+	setTimeout(() => {
+		$(document).on("mousedown.sipickColPopover", (e) => {
+			if (
+				!$(e.target).closest(".sipick-col-popover").length &&
+				!$(e.target).closest($header_el).length
+			) {
+				sipick_close_col_popover();
+			}
+		});
+		$(document).on("keydown.sipickColPopover", (e) => {
+			if (e.key === "Escape") {
+				sipick_close_col_popover();
+			}
+		});
+	}, 0);
+}
+
+function sipick_apply_column_filters(frm) {
+	const field_wrapper = frm.fields_dict.items && frm.fields_dict.items.$wrapper;
+	const grid = frm.fields_dict.items && frm.fields_dict.items.grid;
+	if (!field_wrapper || !grid || !grid.grid_rows) {
+		return;
+	}
+
+	const filters = frm._item_col_filters || {};
+	const active_entries = [];
+	SIPICK_FILTERABLE_COLUMNS.forEach((col) => {
+		const state = filters[col.fieldname];
+		if (!state) return;
+		const has_sel = state.selected && state.selected.size > 0;
+		const has_search = state.search && state.search.trim().length > 0;
+		if (has_sel || has_search) {
+			active_entries.push({ col, state, has_sel, has_search });
+		}
+	});
+
+	let visible_count = 0;
+	const total_count = grid.grid_rows.length;
+
+	grid.grid_rows.forEach((grid_row) => {
+		const doc = grid_row.doc || {};
+		let visible = true;
+		for (const entry of active_entries) {
+			const val = sipick_get_col_value_str(doc, entry.col.fieldname, entry.col.numeric);
+			if (entry.has_sel) {
+				if (!entry.state.selected.has(val)) {
+					visible = false;
+					break;
+				}
+			} else if (entry.has_search) {
+				const term = entry.state.search.trim().toLowerCase();
+				if (!val.toLowerCase().includes(term)) {
+					visible = false;
+					break;
+				}
+			}
+		}
+		$(grid_row.row).toggle(visible);
+		if (visible) {
+			visible_count += 1;
+		}
+	});
+
+	sipick_decorate_column_headers(frm);
+	sipick_render_filter_bar(frm, active_entries, visible_count, total_count);
+}
+
+function sipick_render_filter_bar(frm, active_entries, visible_count, total_count) {
+	const field_wrapper = frm.fields_dict.items && frm.fields_dict.items.$wrapper;
+	if (!field_wrapper) {
+		return;
+	}
+	let $bar = field_wrapper.find(".sipick-col-filter-bar");
+	if (!active_entries.length) {
+		$bar.remove();
+		return;
+	}
+
+	if (!$bar.length) {
+		$bar = $('<div class="sipick-col-filter-bar"></div>');
+		field_wrapper.prepend($bar);
+	}
+
+	const chips = active_entries
+		.map(({ col, state, has_sel }) => {
+			const summary = has_sel
+				? Array.from(state.selected).slice(0, 3).join(", ") +
+				  (state.selected.size > 3 ? ` (+${state.selected.size - 3})` : "")
+				: `"${state.search.trim()}"`;
+			return `
+			<span class="sipick-col-filter-chip" data-fieldname="${frappe.utils.escape_html(
+				col.fieldname
+			)}">
+				<strong>${frappe.utils.escape_html(col.label)}:</strong> ${frappe.utils.escape_html(
+				summary
+			)}
+				<button type="button" class="sipick-col-chip-remove" title="${__(
+					"Clear filter"
+				)}">&times;</button>
+			</span>`;
+		})
+		.join("");
+
+	$bar.html(`
+		<div class="sipick-col-filter-chips">
+			<span class="sipick-col-filter-count">${__(
+				"Showing {0} of {1} rows",
+				[visible_count, total_count]
+			)}</span>
+			${chips}
+		</div>
+		<button type="button" class="btn btn-xs btn-default sipick-col-clear-all">${__(
+			"Clear All Filters"
+		)}</button>
+	`);
+
+	$bar.find(".sipick-col-chip-remove").on("click", function () {
+		const fname = $(this).closest(".sipick-col-filter-chip").attr("data-fieldname");
+		if (frm._item_col_filters && frm._item_col_filters[fname]) {
+			frm._item_col_filters[fname] = { search: "", selected: new Set() };
+		}
+		sipick_apply_column_filters(frm);
+	});
+
+	$bar.find(".sipick-col-clear-all").on("click", () => {
+		frm._item_col_filters = {};
+		sipick_close_col_popover();
+		sipick_apply_column_filters(frm);
+	});
 }

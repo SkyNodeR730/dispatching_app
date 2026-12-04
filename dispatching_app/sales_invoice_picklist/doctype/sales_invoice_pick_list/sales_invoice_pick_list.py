@@ -16,6 +16,9 @@ class SalesInvoicePickList(Document):
 	def onload(self):
 		self.set_onload("item_summary_html", self.get_item_summary_html())
 
+	def on_update(self):
+		self.set_onload("item_summary_html", self.get_item_summary_html())
+
 	def validate(self):
 		self.validate_source_invoices()
 		self.validate_items()
@@ -103,6 +106,8 @@ class SalesInvoicePickList(Document):
 				inv = verified.get(item.sales_invoice)
 				if inv:
 					item.customer_name = inv.customer_name
+			if item.item_code and not item.item_name:
+				item.item_name = frappe.get_cached_value("Item", item.item_code, "item_name") or ""
 
 		return verified
 
@@ -190,7 +195,7 @@ class SalesInvoicePickList(Document):
 			INNER JOIN `tabSales Invoice` si ON si.name = sii.parent
 			WHERE si.name IN %(invoice_names)s
 				AND si.docstatus = 0
-			ORDER BY sii.parent ASC, sii.idx ASC
+			ORDER BY sii.item_code ASC, sii.item_name ASC, sii.parent ASC, si.customer_name ASC, sii.idx ASC
 			""",
 			{"invoice_names": tuple(source_names)},
 			as_dict=True,
@@ -203,6 +208,11 @@ class SalesInvoicePickList(Document):
 			cf = flt(item.conversion_factor) or 1.0
 			qty = flt(item.qty)
 			stock_qty = flt(item.stock_qty) if item.stock_qty else qty * cf
+			item_name = (
+				item.item_name
+				or frappe.get_cached_value("Item", item.item_code, "item_name")
+				or ""
+			)
 
 			if group_same:
 				key = (
@@ -214,7 +224,7 @@ class SalesInvoicePickList(Document):
 				if key not in grouped:
 					grouped[key] = {
 						"item_code": item.item_code,
-						"item_name": item.item_name,
+						"item_name": item_name,
 						"description": item.description,
 						"warehouse": warehouse,
 						"uom": uom,
@@ -244,7 +254,7 @@ class SalesInvoicePickList(Document):
 				row_key = item.sales_invoice_item
 				grouped[row_key] = {
 					"item_code": item.item_code,
-					"item_name": item.item_name,
+					"item_name": item_name,
 					"description": item.description,
 					"warehouse": warehouse,
 					"uom": uom,
@@ -264,9 +274,19 @@ class SalesInvoicePickList(Document):
 					"_customers": [item.customer_name] if item.customer_name else [],
 				}
 
+		sorted_entries = sorted(
+			grouped.values(),
+			key=lambda e: (
+				(e.get("item_code") or "").lower(),
+				(e.get("item_name") or "").lower(),
+				(e.get("sales_invoice") or "").lower(),
+				(e.get("customer_name") or "").lower(),
+			),
+		)
+
 		self.set("items", [])
 		serialized_items = []
-		for entry in grouped.values():
+		for entry in sorted_entries:
 			inv_refs = entry.pop("_invoices")
 			cust_refs = entry.pop("_customers")
 			entry["source_invoice_refs"] = ", ".join(inv_refs)
@@ -374,84 +394,112 @@ class SalesInvoicePickList(Document):
 			"item_summary_html": html,
 		}
 
-	@frappe.whitelist()
-	def get_item_summary_html(self):
-		"""Render an HTML summary card and consolidated SKU-wise breakdown across selected saved Sales Invoices."""
+	def get_item_summary_rows(self):
+		"""Aggregate items by item_code strictly across saved (docstatus = 0) Sales Invoices."""
 		source_rows = self.source_invoices or []
 		items = self.items or []
 
-		if not source_rows and not items:
+		inv_names = list(
+			{
+				r.sales_invoice
+				for r in items
+				if r.sales_invoice
+			}
+			| {
+				r.sales_invoice
+				for r in source_rows
+				if r.sales_invoice
+			}
+		)
+		draft_invoices = set()
+		if inv_names:
+			draft_rows = frappe.get_all(
+				"Sales Invoice",
+				filters={"name": ["in", inv_names], "docstatus": 0},
+				pluck="name",
+			)
+			draft_invoices = set(draft_rows)
+
+		summary_map = {}
+		for item in items:
+			if not item.item_code:
+				continue
+			if item.sales_invoice and inv_names and item.sales_invoice not in draft_invoices:
+				continue
+
+			code = item.item_code
+			if code not in summary_map:
+				item_name = (
+					item.item_name
+					or frappe.get_cached_value("Item", code, "item_name")
+					or ""
+				)
+				summary_map[code] = {
+					"item_code": code,
+					"item_name": item_name,
+					"qty": 0.0,
+					"picked_qty": 0.0,
+				}
+			bucket = summary_map[code]
+			bucket["qty"] += flt(item.qty)
+			bucket["picked_qty"] += flt(item.picked_qty)
+
+		sorted_rows = sorted(
+			summary_map.values(),
+			key=lambda r: (
+				(r["item_code"] or "").lower(),
+				(r["item_name"] or "").lower(),
+			),
+		)
+
+		total_qty = sum(flt(r["qty"]) for r in sorted_rows)
+		total_picked_qty = sum(flt(r["picked_qty"]) for r in sorted_rows)
+		total_invoices = len(draft_invoices) if inv_names else 0
+		total_invoice_value = sum(
+			flt(r.grand_total) for r in source_rows if not inv_names or r.sales_invoice in draft_invoices
+		)
+
+		return {
+			"rows": sorted_rows,
+			"total_qty": total_qty,
+			"total_picked_qty": total_picked_qty,
+			"total_invoices": total_invoices,
+			"total_invoice_value": total_invoice_value,
+		}
+
+	@frappe.whitelist()
+	def get_item_summary_html(self):
+		"""Render an HTML summary card and item-wise 4-column breakdown across saved Sales Invoices."""
+		summary = self.get_item_summary_rows()
+		rows = summary["rows"]
+		total_invoices = summary["total_invoices"]
+		total_qty = summary["total_qty"]
+		total_picked = summary["total_picked_qty"]
+
+		if not rows and not (self.source_invoices or []):
 			return (
 				'<div class="sipick-empty-state">'
 				+ escape_html(_("Click Actions -> Get Saved Sales Invoices to load Draft Sales Invoices."))
 				+ "</div>"
 			)
 
-		invoice_set = {r.sales_invoice for r in source_rows if r.sales_invoice} | {
-			r.sales_invoice for r in items if r.sales_invoice
-		}
-		total_invoices = len(invoice_set)
-		unique_skus = len({r.item_code for r in items if r.item_code})
-		total_qty = sum(flt(r.qty) for r in items)
-		total_picked = sum(flt(r.picked_qty) for r in items)
+		unique_items = len(rows)
 		completion_pct = min(100.0, (total_picked / total_qty) * 100.0) if total_qty > 0 else 0.0
-		total_invoice_value = sum(flt(r.grand_total) for r in source_rows)
-		currency = frappe.get_cached_value("Company", self.company, "default_currency") if self.company else ""
-
-		# Aggregate by (item_code, uom) for the final Item Summary table
-		summary_map = OrderedDict()
-		for item in items:
-			key = (item.item_code or "", item.uom or item.stock_uom or "")
-			if key not in summary_map:
-				summary_map[key] = {
-					"item_code": item.item_code or "",
-					"item_name": item.item_name or "",
-					"warehouse": item.warehouse or "",
-					"uom": item.uom or item.stock_uom or "",
-					"qty": 0.0,
-					"picked_qty": 0.0,
-					"invoices": [],
-				}
-			bucket = summary_map[key]
-			bucket["qty"] += flt(item.qty)
-			bucket["picked_qty"] += flt(item.picked_qty)
-			if item.warehouse and item.warehouse not in bucket["warehouse"]:
-				bucket["warehouse"] = f"{bucket['warehouse']}, {item.warehouse}" if bucket["warehouse"] else item.warehouse
-			refs = item.source_invoice_refs or item.sales_invoice or ""
-			for ref in [x.strip() for x in refs.split(",") if x.strip()]:
-				if ref not in bucket["invoices"]:
-					bucket["invoices"].append(ref)
 
 		rows_html = []
-		for idx, bucket in enumerate(summary_map.values(), start=1):
-			qty = flt(bucket["qty"])
-			picked = flt(bucket["picked_qty"])
-			remaining = max(0.0, qty - picked)
-			if qty > 0 and picked >= qty:
-				badge_cls = "sipick-badge sipick-badge-complete"
-				badge_text = _("Picked")
-			elif picked > 0:
-				badge_cls = "sipick-badge sipick-badge-partial"
-				badge_text = _("Partial")
-			else:
-				badge_cls = "sipick-badge sipick-badge-pending"
-				badge_text = _("Pending")
-
-			invoice_refs = ", ".join(bucket["invoices"])
+		for r in rows:
+			qty = flt(r["qty"])
+			picked = flt(r["picked_qty"])
+			is_diff = picked != qty
+			row_cls = " class=\"sipick-summary-row-diff\"" if is_diff else ""
+			picked_cls = "text-right sipick-qty-diff" if is_diff else "text-right"
 			rows_html.append(
 				f"""
-				<tr>
-					<td>{idx}</td>
-					<td><strong>{escape_html(bucket['item_code'])}</strong><br>
-						<span class="text-muted small">{escape_html(bucket['item_name'])}</span>
-					</td>
-					<td>{escape_html(bucket['warehouse'] or '-')}</td>
-					<td>{escape_html(bucket['uom'] or '-')}</td>
+				<tr{row_cls}>
+					<td><strong>{escape_html(r['item_code'])}</strong></td>
+					<td>{escape_html(r['item_name'])}</td>
 					<td class="text-right">{frappe.format_value(qty, {'fieldtype': 'Float'})}</td>
-					<td class="text-right">{frappe.format_value(picked, {'fieldtype': 'Float'})}</td>
-					<td class="text-right">{frappe.format_value(remaining, {'fieldtype': 'Float'})}</td>
-					<td><span class="small text-muted">{escape_html(invoice_refs)}</span></td>
-					<td><span class="{badge_cls}">{escape_html(badge_text)}</span></td>
+					<td class="{picked_cls}">{frappe.format_value(picked, {'fieldtype': 'Float'})}</td>
 				</tr>
 				"""
 			)
@@ -459,7 +507,7 @@ class SalesInvoicePickList(Document):
 		table_body = (
 			"".join(rows_html)
 			if rows_html
-			else f'<tr><td colspan="9" class="text-center text-muted">{escape_html(_("No items built yet. Click Build Items Summary."))}</td></tr>'
+			else f'<tr><td colspan="4" class="text-center text-muted">{escape_html(_("No items built yet."))}</td></tr>'
 		)
 		progress_cls = "sipick-progress-bar is-complete" if completion_pct >= 100.0 else "sipick-progress-bar"
 
@@ -471,20 +519,16 @@ class SalesInvoicePickList(Document):
 					<div class="sipick-kpi-value">{total_invoices}</div>
 				</div>
 				<div class="sipick-kpi-card">
-					<div class="sipick-kpi-label">{escape_html(_("Unique SKUs"))}</div>
-					<div class="sipick-kpi-value">{unique_skus}</div>
+					<div class="sipick-kpi-label">{escape_html(_("Unique Items"))}</div>
+					<div class="sipick-kpi-value">{unique_items}</div>
 				</div>
 				<div class="sipick-kpi-card">
-					<div class="sipick-kpi-label">{escape_html(_("Total Required Qty"))}</div>
+					<div class="sipick-kpi-label">{escape_html(_("Total Qty"))}</div>
 					<div class="sipick-kpi-value">{frappe.format_value(total_qty, {'fieldtype': 'Float'})}</div>
 				</div>
 				<div class="sipick-kpi-card">
 					<div class="sipick-kpi-label">{escape_html(_("Total Picked Qty"))}</div>
 					<div class="sipick-kpi-value">{frappe.format_value(total_picked, {'fieldtype': 'Float'})}</div>
-				</div>
-				<div class="sipick-kpi-card">
-					<div class="sipick-kpi-label">{escape_html(_("Draft Invoices Value"))}</div>
-					<div class="sipick-kpi-value">{escape_html(fmt_money(total_invoice_value, currency=currency) if currency else str(round(total_invoice_value, 2)))}</div>
 				</div>
 			</div>
 			<div class="sipick-progress-wrap">
@@ -500,20 +544,23 @@ class SalesInvoicePickList(Document):
 				<table class="sipick-summary-table">
 					<thead>
 						<tr>
-							<th>#</th>
-							<th>{escape_html(_("Item"))}</th>
-							<th>{escape_html(_("Warehouse"))}</th>
-							<th>{escape_html(_("UOM"))}</th>
-							<th class="text-right">{escape_html(_("Required Qty"))}</th>
+							<th>{escape_html(_("Item Code"))}</th>
+							<th>{escape_html(_("Item Name"))}</th>
+							<th class="text-right">{escape_html(_("Qty"))}</th>
 							<th class="text-right">{escape_html(_("Picked Qty"))}</th>
-							<th class="text-right">{escape_html(_("Remaining"))}</th>
-							<th>{escape_html(_("Saved Sales Invoices"))}</th>
-							<th>{escape_html(_("Status"))}</th>
 						</tr>
 					</thead>
 					<tbody>
 						{table_body}
 					</tbody>
+					<tfoot>
+						<tr>
+							<td><strong>{escape_html(_("Total"))}</strong></td>
+							<td class="text-muted">{escape_html(_("{0} item(s)").format(unique_items))}</td>
+							<td class="text-right"><strong>{frappe.format_value(total_qty, {'fieldtype': 'Float'})}</strong></td>
+							<td class="text-right"><strong>{frappe.format_value(total_picked, {'fieldtype': 'Float'})}</strong></td>
+						</tr>
+					</tfoot>
 				</table>
 			</div>
 		</div>

@@ -7,11 +7,11 @@
  "engine": "InnoDB",
  "field_order": [
   "item_code",
+  "item_name",
   "sales_invoice",
   "customer_name",
   "qty",
   "picked_qty",
-  "item_name",
   "description",
   "column_break_item_1",
   "warehouse",
@@ -43,6 +43,15 @@
   },
   {
    "columns": 2,
+   "fetch_from": "item_code.item_name",
+   "fieldname": "item_name",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "label": "Item Name",
+   "read_only": 1
+  },
+  {
+   "columns": 2,
    "fieldname": "sales_invoice",
    "fieldtype": "Link",
    "in_list_view": 1,
@@ -60,7 +69,7 @@
    "read_only": 1
   },
   {
-   "columns": 2,
+   "columns": 1,
    "fieldname": "qty",
    "fieldtype": "Float",
    "in_list_view": 1,
@@ -68,19 +77,11 @@
    "reqd": 1
   },
   {
-   "columns": 2,
+   "columns": 1,
    "fieldname": "picked_qty",
    "fieldtype": "Float",
    "in_list_view": 1,
    "label": "Picked Qty"
-  },
-  {
-   "fetch_from": "item_code.item_name",
-   "fieldname": "item_name",
-   "fieldtype": "Data",
-   "in_list_view": 0,
-   "label": "Item Name",
-   "read_only": 1
   },
   {
    "fetch_from": "item_code.description",
@@ -194,7 +195,7 @@
  "index_web_pages_for_search": 1,
  "istable": 1,
  "links": [],
- "modified": "2026-12-04 12:40:00.000000",
+ "modified": "2026-12-04 13:00:00.000000",
  "modified_by": "Administrator",
  "module": "Sales Invoice Picklist",
  "name": "Sales Invoice Pick List Item",
