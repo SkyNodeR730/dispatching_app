@@ -58,6 +58,14 @@ frappe.ui.form.on("Sales Invoice Pick List", {
 		}
 	},
 
+	validate(frm) {
+		sipick_remove_blank_items(frm);
+	},
+
+	before_save(frm) {
+		sipick_remove_blank_items(frm);
+	},
+
 	company(frm) {
 		if (frm.doc.source_invoices && frm.doc.source_invoices.length) {
 			frappe.show_alert({
@@ -168,18 +176,26 @@ frappe.ui.form.on("Sales Invoice Pick List Item", {
 	},
 
 	picked_qty(frm, cdt, cdn) {
-		const row = locals[cdt][cdn];
-		if (flt(row.picked_qty) < 0) {
+		const row = locals[cdt] && locals[cdt][cdn];
+		if (!row) {
+			return;
+		}
+		let val = flt(row.picked_qty);
+		if (val < 0) {
 			frappe.show_alert({
 				message: __("Picked Qty cannot be negative. Resetting to 0."),
 				indicator: "red",
 			});
-			frappe.model.set_value(cdt, cdn, "picked_qty", 0);
+			val = 0;
 		}
-		const is_ok = flt(row.qty) > 0 && flt(row.picked_qty) >= flt(row.qty) ? 1 : 0;
+		if (row.picked_qty !== val) {
+			frappe.model.set_value(cdt, cdn, "picked_qty", val);
+		}
+		const is_ok = flt(row.qty) > 0 && val >= flt(row.qty) ? 1 : 0;
 		if (cint(row.picked) !== is_ok) {
 			row.picked = is_ok;
 		}
+		frm.dirty();
 		sipick_render_summary(frm);
 	},
 
@@ -187,6 +203,18 @@ frappe.ui.form.on("Sales Invoice Pick List Item", {
 		sipick_render_summary(frm);
 	},
 });
+
+function sipick_remove_blank_items(frm) {
+	const items = frm.doc.items || [];
+	const cleaned = items.filter((row) => row && row.item_code);
+	if (cleaned.length !== items.length) {
+		frm.doc.items = cleaned;
+		cleaned.forEach((row, idx) => {
+			row.idx = idx + 1;
+		});
+		frm.refresh_field("items");
+	}
+}
 
 function sipick_configure_items_grid(frm) {
 	const grid = frm.fields_dict.items && frm.fields_dict.items.grid;
@@ -199,10 +227,16 @@ function sipick_configure_items_grid(frm) {
 		df_picked.hidden = 1;
 		df_picked.read_only = 1;
 	}
-	grid.update_docfield_property("picked", "in_list_view", 0);
-	grid.update_docfield_property("picked", "hidden", 1);
-	grid.update_docfield_property("picked_qty", "in_list_view", 1);
-	grid.update_docfield_property("picked_qty", "read_only", 0);
+	const picked_col = grid.get_docfield && grid.get_docfield("picked");
+	if (!picked_col || picked_col.in_list_view !== 0 || picked_col.hidden !== 1) {
+		grid.update_docfield_property("picked", "in_list_view", 0);
+		grid.update_docfield_property("picked", "hidden", 1);
+	}
+	const picked_qty_col = grid.get_docfield && grid.get_docfield("picked_qty");
+	if (!picked_qty_col || picked_qty_col.in_list_view !== 1 || picked_qty_col.read_only !== 0) {
+		grid.update_docfield_property("picked_qty", "in_list_view", 1);
+		grid.update_docfield_property("picked_qty", "read_only", 0);
+	}
 }
 
 function sipick_open_invoice_selector(frm) {
@@ -397,15 +431,15 @@ function sipick_open_invoice_selector(frm) {
 
 				const value_html =
 					row.operator === "between"
-						? `<div class="sipick-filter-between">
-								<input type="${input_type}" ${step_attr} class="form-control input-xs sipick-filter-val1" value="${frappe.utils.escape_html(
+						? `<div class="sipick-filter-between" style="display:flex; flex-wrap:nowrap; align-items:center; gap:6px; width:100%;">
+								<input type="${input_type}" ${step_attr} class="form-control sipick-filter-val1" style="flex:1 1 50%; width:50%; min-width:0; height:32px; margin:0;" value="${frappe.utils.escape_html(
 							row.value1 || ""
 						)}" placeholder="${__("From")}" />
-								<input type="${input_type}" ${step_attr} class="form-control input-xs sipick-filter-val2" value="${frappe.utils.escape_html(
+								<input type="${input_type}" ${step_attr} class="form-control sipick-filter-val2" style="flex:1 1 50%; width:50%; min-width:0; height:32px; margin:0;" value="${frappe.utils.escape_html(
 							row.value2 || ""
 						)}" placeholder="${__("To")}" />
 							</div>`
-						: `<input type="${input_type}" ${step_attr} class="form-control input-xs sipick-filter-val1" value="${frappe.utils.escape_html(
+						: `<input type="${input_type}" ${step_attr} class="form-control sipick-filter-val1" style="width:100%; height:32px; margin:0;" value="${frappe.utils.escape_html(
 								row.value1 || ""
 						  )}" placeholder="${
 								row.operator === "in"
@@ -414,11 +448,11 @@ function sipick_open_invoice_selector(frm) {
 						  }" />`;
 
 				return `
-				<div class="sipick-filter-row" data-row-id="${row.id}">
-					<select class="form-control input-xs sipick-filter-field">${field_opts}</select>
-					<select class="form-control input-xs sipick-filter-op">${op_opts}</select>
-					<div class="sipick-filter-value-wrap">${value_html}</div>
-					<button type="button" class="btn btn-xs btn-default sipick-filter-remove" title="${__(
+				<div class="sipick-filter-row" data-row-id="${row.id}" style="display:flex; flex-wrap:nowrap; align-items:center; gap:8px; margin-bottom:8px; width:100%;">
+					<select class="form-control sipick-filter-field" style="flex:0 0 26%; width:26%; min-width:0; height:32px; margin:0;">${field_opts}</select>
+					<select class="form-control sipick-filter-op" style="flex:0 0 24%; width:24%; min-width:0; height:32px; margin:0;">${op_opts}</select>
+					<div class="sipick-filter-value-wrap" style="flex:1 1 auto; min-width:0; margin:0;">${value_html}</div>
+					<button type="button" class="btn btn-xs btn-default sipick-filter-remove" style="flex:0 0 28px; width:28px; height:32px; padding:0; display:inline-flex; align-items:center; justify-content:center; margin:0; white-space:nowrap;" title="${__(
 						"Remove Filter"
 					)}">&times;</button>
 				</div>`;
@@ -428,7 +462,7 @@ function sipick_open_invoice_selector(frm) {
 		fb_wrapper.html(`
 			<div class="sipick-filter-builder">
 				${rows_html ? `<div class="sipick-filter-rows">${rows_html}</div>` : ""}
-				<div class="sipick-filter-actions">
+				<div class="sipick-filter-actions" style="display:flex; justify-content:space-between; align-items:center; margin-top:6px; gap:8px;">
 					<button type="button" class="btn btn-xs btn-default sipick-add-filter-btn">
 						+ ${__("Add a Filter")}
 					</button>
@@ -651,8 +685,33 @@ function sipick_build_items_summary(frm) {
 				if (r.message) {
 					frm.clear_table("items");
 					(r.message.items || []).forEach((row) => {
-						const child = frm.add_child("items");
-						Object.assign(child, row);
+						if (!row || !row.item_code || flt(row.qty) <= 0) {
+							return;
+						}
+						const qty = flt(row.qty);
+						const picked_qty =
+							row.picked_qty !== undefined && row.picked_qty !== null && row.picked_qty !== ""
+								? flt(row.picked_qty)
+								: qty;
+						frm.add_child("items", {
+							item_code: row.item_code,
+							item_name: row.item_name || "",
+							description: row.description || "",
+							warehouse: row.warehouse || "",
+							uom: row.uom || "",
+							stock_uom: row.stock_uom || "",
+							conversion_factor: flt(row.conversion_factor) || 1.0,
+							qty: qty,
+							stock_qty: flt(row.stock_qty) || qty * (flt(row.conversion_factor) || 1.0),
+							picked_qty: picked_qty,
+							picked: qty > 0 && picked_qty >= qty ? 1 : 0,
+							batch_no: row.batch_no || "",
+							serial_no: row.serial_no || "",
+							serial_and_batch_bundle: row.serial_and_batch_bundle || "",
+							sales_invoice: row.sales_invoice || "",
+							sales_invoice_item: row.sales_invoice_item || "",
+							source_invoice_refs: row.source_invoice_refs || "",
+						});
 					});
 					frm.refresh_field("items");
 					frm.dirty();

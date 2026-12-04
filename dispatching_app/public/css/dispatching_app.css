@@ -200,35 +200,83 @@
 .sipick-filter-rows {
 	display: flex;
 	flex-direction: column;
-	gap: 8px;
-	margin-bottom: 10px;
+	gap: 0;
+	margin-bottom: 4px;
 }
 
 .sipick-filter-row {
-	display: grid;
-	grid-template-columns: 1.1fr 0.9fr 1.6fr auto;
-	gap: 8px;
+	display: flex;
+	flex-wrap: nowrap;
 	align-items: center;
+	gap: 8px;
+	margin-bottom: 8px;
+	width: 100%;
+}
+
+.sipick-filter-row .form-control {
+	margin: 0;
+	height: 32px;
+}
+
+.sipick-filter-field {
+	flex: 0 0 26%;
+	width: 26%;
+	min-width: 0;
+}
+
+.sipick-filter-op {
+	flex: 0 0 24%;
+	width: 24%;
+	min-width: 0;
+}
+
+.sipick-filter-value-wrap {
+	flex: 1 1 auto;
+	min-width: 0;
+	margin: 0;
+}
+
+.sipick-filter-value-wrap > input {
+	width: 100%;
+	height: 32px;
+	margin: 0;
 }
 
 .sipick-filter-between {
-	display: grid;
-	grid-template-columns: 1fr 1fr;
+	display: flex;
+	flex-wrap: nowrap;
+	align-items: center;
 	gap: 6px;
+	width: 100%;
+}
+
+.sipick-filter-between > input {
+	flex: 1 1 50%;
+	width: 50%;
+	min-width: 0;
+	height: 32px;
+	margin: 0;
 }
 
 .sipick-filter-actions {
 	display: flex;
 	justify-content: space-between;
 	align-items: center;
+	margin-top: 6px;
 	gap: 8px;
 }
 
 .sipick-filter-remove {
+	flex: 0 0 28px;
 	width: 28px;
-	height: 28px;
+	height: 32px;
 	padding: 0;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	margin: 0;
 	line-height: 1;
 	font-size: 16px;
+	white-space: nowrap;
 	color: var(--text-muted, #6c7680);
 }

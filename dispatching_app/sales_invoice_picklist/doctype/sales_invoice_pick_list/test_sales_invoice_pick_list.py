@@ -168,3 +168,30 @@ class TestSalesInvoicePickList(FrappeTestCase):
 
 		with self.assertRaises(frappe.ValidationError):
 			append_invoice_to_pick_list(si_sub.name, pick_doc.name)
+
+	def test_blank_rows_stripped_and_edited_picked_qty_preserved_on_save(self):
+		si = self._make_draft_sales_invoice(qty=5)
+		pick = frappe.get_doc(
+			{
+				"doctype": "Sales Invoice Pick List",
+				"company": "_Test Company",
+				"source_invoices": [{"sales_invoice": si.name}],
+			}
+		)
+		res = pick.build_items_summary()
+		self.assertNotIn("name", res["items"][0])
+		self.assertNotIn("doctype", res["items"][0])
+
+		# Simulate an empty grid row and an explicit user edit (including 0)
+		pick.append("items", {})
+		pick.items[0].picked_qty = 0
+		pick.insert()
+		pick.reload()
+
+		self.assertEqual(len(pick.items), 1)
+		self.assertEqual(pick.items[0].picked_qty, 0)
+
+		pick.items[0].picked_qty = 3
+		pick.save()
+		pick.reload()
+		self.assertEqual(pick.items[0].picked_qty, 3)

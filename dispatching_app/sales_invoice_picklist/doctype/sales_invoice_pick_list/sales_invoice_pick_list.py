@@ -16,10 +16,25 @@ class SalesInvoicePickList(Document):
 	def onload(self):
 		self.set_onload("item_summary_html", self.get_item_summary_html())
 
+	def before_validate(self):
+		self.clean_blank_items()
+
 	def validate(self):
+		self.clean_blank_items()
 		self.validate_source_invoices()
 		self.validate_items()
 		self.set_status()
+
+	def before_save(self):
+		self.clean_blank_items()
+
+	def clean_blank_items(self):
+		"""Remove any blank/empty item rows before mandatory validation without altering picked_qty."""
+		valid_rows = [row for row in (self.items or []) if row.item_code]
+		if len(valid_rows) != len(self.items or []):
+			self.set("items", valid_rows)
+		for idx, row in enumerate(self.items or [], start=1):
+			row.idx = idx
 
 	def before_submit(self):
 		self.validate_source_invoices()
@@ -191,6 +206,8 @@ class SalesInvoicePickList(Document):
 
 		grouped = OrderedDict()
 		for item in invoice_items:
+			if not item.item_code or flt(item.qty) <= 0:
+				continue
 			warehouse = item.warehouse or fallback_wh
 			uom = item.uom or item.stock_uom
 			cf = flt(item.conversion_factor) or 1.0
@@ -286,8 +303,8 @@ class SalesInvoicePickList(Document):
 				1 if (flt(entry["picked_qty"]) >= flt(entry["qty"]) and flt(entry["qty"]) > 0) else 0
 			)
 
-			row = self.append("items", entry)
-			serialized_items.append(row.as_dict())
+			self.append("items", entry)
+			serialized_items.append(dict(entry))
 
 		html = self.get_item_summary_html()
 		self.set_onload("item_summary_html", html)

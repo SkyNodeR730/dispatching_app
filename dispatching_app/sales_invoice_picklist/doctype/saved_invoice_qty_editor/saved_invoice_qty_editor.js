@@ -135,8 +135,23 @@ function siqe_load_items(frm) {
 		callback(r) {
 			frm.clear_table("editor_rows");
 			(r.message || []).forEach((row) => {
-				const child = frm.add_child("editor_rows");
-				Object.assign(child, row);
+				if (!row || !row.item_code) {
+					return;
+				}
+				frm.add_child("editor_rows", {
+					sales_invoice: row.sales_invoice,
+					customer: row.customer,
+					customer_name: row.customer_name,
+					sales_invoice_item: row.sales_invoice_item,
+					item_code: row.item_code,
+					item_name: row.item_name,
+					uom: row.uom,
+					current_qty: flt(row.current_qty),
+					new_qty: flt(row.new_qty),
+					qty_diff: flt(row.qty_diff),
+					rate: flt(row.rate),
+					amount: flt(row.amount),
+				});
 			});
 			frm.refresh_field("editor_rows");
 			frm.dirty();
