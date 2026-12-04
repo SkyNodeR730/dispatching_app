@@ -298,25 +298,114 @@ function sipick_open_invoice_selector(frm) {
 		)
 	);
 
+	const PRIORITY_FIELDNAMES = [
+		"name",
+		"customer",
+		"customer_name",
+		"posting_date",
+		"due_date",
+		"company",
+		"driver",
+		"driver_name",
+		"custom_driver",
+		"custom_driver_name",
+		"territory",
+		"sales_partner",
+		"set_warehouse",
+		"grand_total",
+		"total_qty",
+		"po_no",
+	];
+	const PRIORITY_INDEX = Object.fromEntries(
+		PRIORITY_FIELDNAMES.map((fn, idx) => [fn, idx])
+	);
+	const FILTERABLE_FIELDTYPES = [
+		"Data",
+		"Link",
+		"Select",
+		"Date",
+		"Datetime",
+		"Int",
+		"Float",
+		"Currency",
+		"Check",
+		"Small Text",
+	];
+	const DISALLOWED_FIELDNAMES = new Set(["docstatus", "status"]);
+
+	const map_si_ui_type = (fieldtype) => {
+		if (fieldtype === "Date" || fieldtype === "Datetime") return "date";
+		if (fieldtype === "Int" || fieldtype === "Float" || fieldtype === "Currency") return "number";
+		if (fieldtype === "Select") return "select";
+		if (fieldtype === "Link") return "link";
+		if (fieldtype === "Check") return "check";
+		return "text";
+	};
+
+	const build_fields_from_meta = () => {
+		const meta = frappe.get_meta("Sales Invoice");
+		if (!meta || !Array.isArray(meta.fields) || !meta.fields.length) {
+			return [];
+		}
+
+		const collected = new Map();
+		collected.set("name", {
+			fieldname: "name",
+			label: __("Sales Invoice"),
+			fieldtype: "Data",
+			type: "text",
+			options: "",
+		});
+
+		meta.fields.forEach((df) => {
+			const fn = df && df.fieldname;
+			if (
+				!fn ||
+				collected.has(fn) ||
+				DISALLOWED_FIELDNAMES.has(fn) ||
+				cint(df.hidden) ||
+				cint(df.istable) ||
+				!FILTERABLE_FIELDTYPES.includes(df.fieldtype)
+			) {
+				return;
+			}
+			collected.set(fn, {
+				fieldname: fn,
+				label: __(df.label || fn),
+				fieldtype: df.fieldtype,
+				type: map_si_ui_type(df.fieldtype),
+				options: df.options || "",
+			});
+		});
+
+		return Array.from(collected.values()).sort((a, b) => {
+			const a_has = Object.prototype.hasOwnProperty.call(PRIORITY_INDEX, a.fieldname);
+			const b_has = Object.prototype.hasOwnProperty.call(PRIORITY_INDEX, b.fieldname);
+			if (a_has && b_has) return PRIORITY_INDEX[a.fieldname] - PRIORITY_INDEX[b.fieldname];
+			if (a_has) return -1;
+			if (b_has) return 1;
+			return (a.label || a.fieldname).localeCompare(b.label || b.fieldname, undefined, {
+				sensitivity: "base",
+			});
+		});
+	};
+
 	const DEFAULT_FILTER_FIELDS = [
 		{ fieldname: "name", label: __("Sales Invoice"), fieldtype: "Data", type: "text", options: "" },
 		{ fieldname: "customer", label: __("Customer"), fieldtype: "Link", type: "link", options: "Customer" },
 		{ fieldname: "customer_name", label: __("Customer Name"), fieldtype: "Data", type: "text", options: "" },
 		{ fieldname: "posting_date", label: __("Posting Date"), fieldtype: "Date", type: "date", options: "" },
-		{ fieldname: "due_date", label: __("Due Date"), fieldtype: "Date", type: "date", options: "" },
 		{ fieldname: "company", label: __("Company"), fieldtype: "Link", type: "link", options: "Company" },
-		{ fieldname: "territory", label: __("Territory"), fieldtype: "Link", type: "link", options: "Territory" },
-		{ fieldname: "sales_partner", label: __("Sales Partner"), fieldtype: "Link", type: "link", options: "Sales Partner" },
-		{ fieldname: "set_warehouse", label: __("Set Warehouse"), fieldtype: "Link", type: "link", options: "Warehouse" },
 		{ fieldname: "grand_total", label: __("Grand Total"), fieldtype: "Currency", type: "number", options: "" },
-		{ fieldname: "total_qty", label: __("Total Qty"), fieldtype: "Float", type: "number", options: "" },
-		{ fieldname: "po_no", label: __("Customer PO Number"), fieldtype: "Data", type: "text", options: "" },
 	];
 
+	const initial_meta_fields = build_fields_from_meta();
 	let FILTER_FIELDS =
-		Array.isArray(frappe._sipick_si_filter_fields) && frappe._sipick_si_filter_fields.length
-			? frappe._sipick_si_filter_fields
-			: DEFAULT_FILTER_FIELDS;
+		initial_meta_fields.length
+			? initial_meta_fields
+			: Array.isArray(frappe._sipick_si_filter_fields) && frappe._sipick_si_filter_fields.length
+				? frappe._sipick_si_filter_fields
+				: DEFAULT_FILTER_FIELDS;
 
 	const OPERATORS_BY_TYPE = {
 		date: [
@@ -342,6 +431,10 @@ function sipick_open_invoice_selector(frm) {
 			{ value: "!=", label: __("Not Equals") },
 			{ value: "in", label: __("In") },
 		],
+		check: [
+			{ value: "=", label: __("Equals") },
+			{ value: "!=", label: __("Not Equals") },
+		],
 		link: [
 			{ value: "like", label: __("Like") },
 			{ value: "=", label: __("Equals") },
@@ -360,6 +453,7 @@ function sipick_open_invoice_selector(frm) {
 		date: "=",
 		number: "=",
 		select: "=",
+		check: "=",
 		link: "like",
 		text: "like",
 	};
@@ -609,6 +703,21 @@ function sipick_open_invoice_selector(frm) {
 		ac_target = { $input, state, meta };
 		const query_txt = get_query_token($input.val(), state.operator);
 
+		if (field_type === "check") {
+			const q_lower = query_txt.toLowerCase();
+			const check_opts = [
+				{ value: "1", label: __("Yes"), description: "1" },
+				{ value: "0", label: __("No"), description: "0" },
+			].filter(
+				(o) =>
+					!q_lower ||
+					o.label.toLowerCase().includes(q_lower) ||
+					o.value.includes(q_lower)
+			);
+			render_ac_items(check_opts, __("No matching options"));
+			return;
+		}
+
 		if (field_type === "select") {
 			const select_vals = String(meta.options || "")
 				.split("\n")
@@ -786,11 +895,13 @@ function sipick_open_invoice_selector(frm) {
 					const placeholder =
 						row.operator === "in"
 							? __("Comma-separated values")
-							: meta.options && field_type === "link"
-								? __("Search {0}...", [__(meta.label)])
-								: field_type === "select"
-									? __("Select {0}...", [__(meta.label)])
-									: __("Value");
+							: field_type === "check"
+								? __("Yes (1) or No (0)")
+								: meta.options && field_type === "link"
+									? __("Search {0}...", [__(meta.label)])
+									: field_type === "select"
+										? __("Select {0}...", [__(meta.label)])
+										: __("Value");
 					value_html = `<input type="${input_type}" ${step_attr} autocomplete="off" class="form-control sipick-filter-val1" style="width:100%; height:32px; margin:0;" value="${frappe.utils.escape_html(
 						row.value1 || ""
 					)}" placeholder="${frappe.utils.escape_html(placeholder)}" />`;
@@ -1069,20 +1180,31 @@ function sipick_open_invoice_selector(frm) {
 	render_filter_builder();
 	load_invoices();
 
-	if (!Array.isArray(frappe._sipick_si_filter_fields) || !frappe._sipick_si_filter_fields.length) {
-		frappe.call({
-			method: "dispatching_app.api.get_sales_invoice_filter_fields",
-			callback(r) {
-				if (Array.isArray(r.message) && r.message.length) {
-					frappe._sipick_si_filter_fields = r.message;
-					FILTER_FIELDS = r.message;
-					if (dialog.$wrapper && dialog.$wrapper.is(":visible")) {
-						render_filter_builder();
+	frappe.model.with_doctype("Sales Invoice", () => {
+		const meta_fields = build_fields_from_meta();
+		if (meta_fields.length) {
+			frappe._sipick_si_filter_fields = meta_fields;
+			FILTER_FIELDS = meta_fields;
+			if (dialog.$wrapper && dialog.$wrapper.is(":visible")) {
+				render_filter_builder();
+			}
+			return;
+		}
+		if (!Array.isArray(frappe._sipick_si_filter_fields) || !frappe._sipick_si_filter_fields.length) {
+			frappe.call({
+				method: "dispatching_app.api.get_sales_invoice_filter_fields",
+				callback(r) {
+					if (Array.isArray(r.message) && r.message.length) {
+						frappe._sipick_si_filter_fields = r.message;
+						FILTER_FIELDS = r.message;
+						if (dialog.$wrapper && dialog.$wrapper.is(":visible")) {
+							render_filter_builder();
+						}
 					}
-				}
-			},
-		});
-	}
+				},
+			});
+		}
+	});
 }
 
 function sipick_build_items_summary(frm) {

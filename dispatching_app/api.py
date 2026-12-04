@@ -136,51 +136,39 @@ def saved_sales_invoice_query(doctype, txt, searchfield, start, page_len, filter
 	)
 
 
-CURATED_SI_FILTER_FIELDS = [
-	{"fieldname": "name", "label": "Sales Invoice", "fieldtype": "Data", "type": "text"},
-	{"fieldname": "customer", "label": "Customer", "fieldtype": "Link", "type": "link", "options": "Customer"},
-	{"fieldname": "customer_name", "label": "Customer Name", "fieldtype": "Data", "type": "text"},
-	{"fieldname": "posting_date", "label": "Posting Date", "fieldtype": "Date", "type": "date"},
-	{"fieldname": "due_date", "label": "Due Date", "fieldtype": "Date", "type": "date"},
-	{"fieldname": "company", "label": "Company", "fieldtype": "Link", "type": "link", "options": "Company"},
-	{"fieldname": "territory", "label": "Territory", "fieldtype": "Link", "type": "link", "options": "Territory"},
-	{"fieldname": "sales_partner", "label": "Sales Partner", "fieldtype": "Link", "type": "link", "options": "Sales Partner"},
-	{"fieldname": "set_warehouse", "label": "Set Warehouse", "fieldtype": "Link", "type": "link", "options": "Warehouse"},
-	{"fieldname": "grand_total", "label": "Grand Total", "fieldtype": "Currency", "type": "number"},
-	{"fieldname": "total_qty", "label": "Total Qty", "fieldtype": "Float", "type": "number"},
-	{"fieldname": "po_no", "label": "Customer PO Number", "fieldtype": "Data", "type": "text"},
-]
+PRIORITY_SI_FILTER_FIELDS = (
+	"name",
+	"customer",
+	"customer_name",
+	"posting_date",
+	"due_date",
+	"company",
+	"driver",
+	"driver_name",
+	"custom_driver",
+	"custom_driver_name",
+	"territory",
+	"sales_partner",
+	"set_warehouse",
+	"grand_total",
+	"total_qty",
+	"po_no",
+)
 
-EXCLUDED_SI_FILTER_FIELDS = {
-	"docstatus",
-	"status",
-	"amended_from",
-	"is_return",
-	"return_against",
-	"outstanding_amount",
-	"paid_amount",
-	"base_grand_total",
-	"base_total",
-	"base_net_total",
-	"base_rounded_total",
-	"rounded_total",
-	"naming_series",
-	"title",
-	"idx",
-	"owner",
-	"modified_by",
-	"creation",
-	"modified",
-	"is_pos",
-	"is_consolidated",
-	"is_debit_note",
-	"update_billed_amount_in_sales_order",
-	"update_billed_amount_in_delivery_note",
-	"represents_company",
-	"inter_company_invoice_reference",
-}
+DISALLOWED_SI_FILTER_FIELDS = {"docstatus", "status"}
 
-SUPPORTED_SI_FILTER_FIELDTYPES = ("Data", "Link", "Select", "Date", "Datetime", "Int", "Float", "Currency")
+SUPPORTED_SI_FILTER_FIELDTYPES = (
+	"Data",
+	"Link",
+	"Select",
+	"Date",
+	"Datetime",
+	"Int",
+	"Float",
+	"Currency",
+	"Check",
+	"Small Text",
+)
 
 ALLOWED_OPERATORS = {
 	"equals": "=",
@@ -206,69 +194,53 @@ def _map_si_ui_type(fieldtype):
 		return "select"
 	if fieldtype == "Link":
 		return "link"
+	if fieldtype == "Check":
+		return "check"
 	return "text"
 
 
 def _build_sales_invoice_filter_fields():
-	"""Return relevant Sales Invoice list-view/standard-filter fields (excluding Draft-incompatible/clutter fields)."""
+	"""Build filter options dynamically from all filterable Sales Invoice DocType fields (excluding hidden/table/status)."""
 	meta = frappe.get_meta("Sales Invoice")
-	fields = []
-	seen = set()
+	priority_index = {fn: idx for idx, fn in enumerate(PRIORITY_SI_FILTER_FIELDS)}
 
-	for spec in CURATED_SI_FILTER_FIELDS:
-		fn = spec["fieldname"]
-		if fn == "name":
-			fields.append(
-				{
-					"fieldname": "name",
-					"label": _(spec["label"]),
-					"fieldtype": "Data",
-					"type": "text",
-					"options": "",
-				}
-			)
-			seen.add(fn)
-			continue
-
-		if not meta.has_field(fn):
-			continue
-		df = meta.get_field(fn)
-		ft = (df.fieldtype if df else None) or spec["fieldtype"]
-		label = (df.label if df and df.label else None) or spec["label"]
-		options = (df.options if df and df.options else None) or spec.get("options") or ""
-		fields.append(
-			{
-				"fieldname": fn,
-				"label": _(label),
-				"fieldtype": ft,
-				"type": _map_si_ui_type(ft),
-				"options": options,
-			}
-		)
-		seen.add(fn)
+	collected = {
+		"name": {
+			"fieldname": "name",
+			"label": _("Sales Invoice"),
+			"fieldtype": "Data",
+			"type": "text",
+			"options": "",
+		}
+	}
 
 	for df in meta.fields or []:
 		fn = df.fieldname
 		if (
 			not fn
-			or fn in seen
-			or fn in EXCLUDED_SI_FILTER_FIELDS
-			or df.hidden
-			or not (df.in_list_view or df.in_standard_filter)
+			or fn in collected
+			or fn in DISALLOWED_SI_FILTER_FIELDS
+			or cint(df.hidden)
+			or cint(getattr(df, "istable", 0))
 			or df.fieldtype not in SUPPORTED_SI_FILTER_FIELDTYPES
 		):
 			continue
-		fields.append(
-			{
-				"fieldname": fn,
-				"label": _(df.label or fn),
-				"fieldtype": df.fieldtype,
-				"type": _map_si_ui_type(df.fieldtype),
-				"options": df.options or "",
-			}
-		)
-		seen.add(fn)
+		collected[fn] = {
+			"fieldname": fn,
+			"label": _(df.label or fn),
+			"fieldtype": df.fieldtype,
+			"type": _map_si_ui_type(df.fieldtype),
+			"options": df.options or "",
+		}
 
+	fields = list(collected.values())
+	fields.sort(
+		key=lambda item: (
+			0 if item["fieldname"] in priority_index else 1,
+			priority_index.get(item["fieldname"], 9999),
+			(item["label"] or item["fieldname"]).lower(),
+		)
+	)
 	return fields
 
 
@@ -282,6 +254,8 @@ def _get_allowed_dynamic_fields():
 			allowed[entry["fieldname"]] = "int"
 		elif ft in ("Float", "Currency"):
 			allowed[entry["fieldname"]] = "float"
+		elif ft == "Check":
+			allowed[entry["fieldname"]] = "check"
 		else:
 			allowed[entry["fieldname"]] = "string"
 	return allowed
@@ -444,6 +418,13 @@ def _coerce_filter_value(fieldtype, op, value):
 
 	if op == "like":
 		return text if "%" in text else f"%{text}%"
+	if fieldtype == "check":
+		lowered = text.lower()
+		if lowered in ("1", "yes", "true", "y"):
+			return 1
+		if lowered in ("0", "no", "false", "n"):
+			return 0
+		return 1 if cint(text) else 0
 	if fieldtype == "int":
 		return cint(text)
 	if fieldtype == "float":

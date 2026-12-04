@@ -194,10 +194,16 @@ class TestSalesInvoicePickList(FrappeTestCase):
 			"grand_total",
 			"total_qty",
 			"po_no",
+			"currency",
+			"selling_price_list",
+			"update_stock",
+			"remarks",
 		):
 			self.assertIn(expected_fn, fieldnames)
 		self.assertNotIn("docstatus", fieldnames)
 		self.assertNotIn("status", fieldnames)
+		self.assertNotIn("items", fieldnames)
+		self.assertNotIn("taxes", fieldnames)
 
 		si_small = self._make_draft_sales_invoice(qty=1)
 		si_large = self._make_draft_sales_invoice(qty=10)
@@ -209,6 +215,7 @@ class TestSalesInvoicePickList(FrappeTestCase):
 			dynamic_filters=[
 				{"fieldname": "total_qty", "operator": "between", "value": ["5", "15"]},
 				{"fieldname": "grand_total", "operator": ">=", "value": "500"},
+				{"fieldname": "update_stock", "operator": "=", "value": "0"},
 				{"fieldname": "name", "operator": "like", "value": si_large.name[:6]},
 			],
 		)
