@@ -30,6 +30,8 @@ class SalesInvoicePickList(Document):
 		self.set_onload("item_summary_html", self.get_item_summary_html())
 
 	def on_update(self):
+		if self.docstatus == 0:
+			self._sync_picked_qty_to_draft_sales_invoices()
 		self.set_onload("item_summary_html", self.get_item_summary_html())
 
 	def validate(self):
@@ -77,18 +79,7 @@ class SalesInvoicePickList(Document):
 				names.append(row.sales_invoice)
 		return names
 
-	def _sync_and_submit_related_sales_invoices(self):
-		"""Verify every related Sales Invoice is still Draft (docstatus = 0),
-		sync adjusted picked_qty onto its items, and submit each invoice in a savepoint.
-		"""
-		invoice_names = self._collect_related_invoice_names()
-		if not invoice_names:
-			return []
-
-		# Strictly enforce docstatus == 0 right before submission
-		validate_saved_sales_invoices(invoice_names, company=self.company)
-
-		# Map unambiguous per-invoice item adjustments from Pick List items
+	def _collect_edits_by_invoice(self):
 		edits_by_invoice = defaultdict(list)
 		for row in self.items or []:
 			refs = [
@@ -103,8 +94,188 @@ class SalesInvoicePickList(Document):
 			if not inv_name:
 				continue
 			edits_by_invoice[inv_name].append(row)
+		return edits_by_invoice
+
+	@staticmethod
+	def _find_target_invoice_item(inv, inv_items_by_name, pick_row):
+		if pick_row.sales_invoice_item:
+			found = inv_items_by_name.get(pick_row.sales_invoice_item)
+			if found:
+				return found
+		if not pick_row.item_code:
+			return None
+
+		wh = pick_row.warehouse or ""
+		uom = pick_row.uom or ""
+		candidates = [
+			d
+			for d in (inv.items or [])
+			if d.item_code == pick_row.item_code
+			and (not wh or (d.warehouse or "") == wh)
+			and (not uom or (d.uom or "") == uom)
+		]
+		if not candidates and wh:
+			candidates = [
+				d
+				for d in (inv.items or [])
+				if d.item_code == pick_row.item_code and (not uom or (d.uom or "") == uom)
+			]
+		return candidates[0] if len(candidates) == 1 else None
+
+	def _apply_pick_rows_to_invoice(self, inv, pick_rows):
+		if inv.docstatus != 0:
+			frappe.throw(
+				_("Only saved/draft Sales Invoices can be updated. {0} has docstatus = {1}.").format(
+					frappe.bold(inv.name), inv.docstatus
+				),
+				frappe.ValidationError,
+			)
+
+		inv_items_by_name = {d.name: d for d in (inv.items or [])}
+		items_to_remove = set()
+		synced_rows = []
+		removed_rows = []
+		modified = False
+
+		for pick_row in pick_rows or []:
+			target_item = self._find_target_invoice_item(inv, inv_items_by_name, pick_row)
+			if not target_item:
+				continue
+
+			picked_qty = flt(pick_row.picked_qty)
+			if picked_qty == 0:
+				items_to_remove.add(target_item.name)
+				removed_rows.append(pick_row)
+				modified = True
+			else:
+				if picked_qty != flt(target_item.qty):
+					cf = flt(target_item.conversion_factor) or 1.0
+					target_item.qty = picked_qty
+					target_item.stock_qty = picked_qty * cf
+					target_item.amount = picked_qty * flt(target_item.rate)
+					modified = True
+				synced_rows.append((pick_row, picked_qty, target_item.name))
+
+		if items_to_remove:
+			remaining = [d for d in (inv.items or []) if d.name not in items_to_remove]
+			if not remaining:
+				frappe.throw(
+					_("Cannot remove all items from Sales Invoice {0}.").format(
+						frappe.bold(inv.name)
+					),
+					frappe.ValidationError,
+				)
+			inv.set("items", remaining)
+			for idx, d in enumerate(inv.items, start=1):
+				d.idx = idx
+
+		if modified:
+			inv.check_permission("write")
+			inv.run_method("calculate_taxes_and_totals")
+			inv.save(ignore_permissions=False)
+
+		return {
+			"modified": modified,
+			"synced_rows": synced_rows,
+			"removed_rows": removed_rows,
+		}
+
+	def _apply_synced_pick_rows_to_self(self, synced_rows, removed_pick_row_names):
+		for pick_row, synced_qty, sii_name in synced_rows or []:
+			updates = {}
+			if flt(pick_row.qty) != synced_qty:
+				pick_row.qty = synced_qty
+				updates["qty"] = synced_qty
+			if cint(pick_row.picked) != 1:
+				pick_row.picked = 1
+				updates["picked"] = 1
+			if not pick_row.sales_invoice_item and sii_name:
+				pick_row.sales_invoice_item = sii_name
+				updates["sales_invoice_item"] = sii_name
+			if updates and pick_row.name:
+				pick_row.db_set(updates, update_modified=False)
+
+		if removed_pick_row_names:
+			removed_set = set(removed_pick_row_names)
+			frappe.db.delete(
+				"Sales Invoice Pick List Item",
+				{"name": ["in", list(removed_set)]},
+			)
+			remaining = [row for row in (self.items or []) if row.name not in removed_set]
+			self.set("items", remaining)
+			for idx, row in enumerate(self.items or [], start=1):
+				if cint(row.idx) != idx:
+					row.idx = idx
+					if row.name:
+						row.db_set("idx", idx, update_modified=False)
+
+	def _sync_picked_qty_to_draft_sales_invoices(self):
+		"""Immediately synchronize Picked Qty changes on Save to related Draft (docstatus = 0) Sales Invoices."""
+		if self.docstatus != 0:
+			return []
+
+		edits_by_invoice = self._collect_edits_by_invoice()
+		if not edits_by_invoice:
+			return []
+
+		invoice_names = list(edits_by_invoice.keys())
+		validate_saved_sales_invoices(invoice_names, company=self.company)
+
+		updated_invoices = []
+		all_synced_rows = []
+		removed_pick_row_names = []
+		source_rows_by_inv = {
+			r.sales_invoice: r for r in (self.source_invoices or []) if r.sales_invoice
+		}
+
+		savepoint = "sync_pick_list_draft_invoices"
+		frappe.db.savepoint(savepoint)
+		try:
+			for inv_name in invoice_names:
+				inv = frappe.get_doc("Sales Invoice", inv_name)
+				result = self._apply_pick_rows_to_invoice(inv, edits_by_invoice[inv_name])
+				all_synced_rows.extend(result["synced_rows"])
+				removed_pick_row_names.extend(
+					row.name for row in result["removed_rows"] if getattr(row, "name", None)
+				)
+				if result["modified"]:
+					updated_invoices.append(inv.name)
+					src_row = source_rows_by_inv.get(inv.name)
+					if src_row:
+						src_row.grand_total = inv.grand_total
+						src_row.status = inv.status
+						if src_row.name:
+							src_row.db_set(
+								{"grand_total": inv.grand_total, "status": inv.status},
+								update_modified=False,
+							)
+
+			self._apply_synced_pick_rows_to_self(all_synced_rows, removed_pick_row_names)
+			if updated_invoices or removed_pick_row_names or all_synced_rows:
+				self.refresh_stock_qty()
+			if updated_invoices:
+				self.set_onload("synced_draft_invoices", updated_invoices)
+		except Exception:
+			frappe.db.rollback(save_point=savepoint)
+			raise
+
+		return updated_invoices
+
+	def _sync_and_submit_related_sales_invoices(self):
+		"""Verify every related Sales Invoice is still Draft (docstatus = 0),
+		run a final quantity sync safety check, and submit each invoice in a savepoint.
+		"""
+		invoice_names = self._collect_related_invoice_names()
+		if not invoice_names:
+			return []
+
+		# Strictly enforce docstatus == 0 right before submission
+		validate_saved_sales_invoices(invoice_names, company=self.company)
+		edits_by_invoice = self._collect_edits_by_invoice()
 
 		submitted = []
+		all_synced_rows = []
+		removed_pick_row_names = []
 		savepoint = "submit_pick_list_sales_invoices"
 		frappe.db.savepoint(savepoint)
 		try:
@@ -122,64 +293,26 @@ class SalesInvoicePickList(Document):
 					)
 				inv.check_permission("submit")
 
-				inv_items_by_name = {d.name: d for d in (inv.items or [])}
-				items_to_remove = set()
-				modified = False
-
-				for pick_row in edits_by_invoice.get(inv_name, []):
-					picked_qty = flt(pick_row.picked_qty)
-					if picked_qty == flt(pick_row.qty):
-						continue
-
-					target_item = None
-					if pick_row.sales_invoice_item:
-						target_item = inv_items_by_name.get(pick_row.sales_invoice_item)
-					elif pick_row.item_code:
-						candidates = [
-							d
-							for d in (inv.items or [])
-							if d.item_code == pick_row.item_code
-							and (not pick_row.uom or d.uom == pick_row.uom)
-						]
-						if len(candidates) == 1:
-							target_item = candidates[0]
-
-					if not target_item:
-						continue
-
-					if picked_qty == 0:
-						items_to_remove.add(target_item.name)
-						modified = True
-					elif picked_qty != flt(target_item.qty):
-						cf = flt(target_item.conversion_factor) or 1.0
-						target_item.qty = picked_qty
-						target_item.stock_qty = picked_qty * cf
-						modified = True
-
-				if items_to_remove:
-					remaining = [d for d in inv.items if d.name not in items_to_remove]
-					if not remaining:
-						frappe.throw(
-							_("Cannot remove all items from Sales Invoice {0} during Pick List submit.").format(
-								frappe.bold(inv_name)
-							),
-							frappe.ValidationError,
-						)
-					inv.set("items", remaining)
-					for idx, d in enumerate(inv.items, start=1):
-						d.idx = idx
-
-				if modified:
-					inv.run_method("calculate_taxes_and_totals")
-					inv.save()
+				result = self._apply_pick_rows_to_invoice(inv, edits_by_invoice.get(inv_name, []))
+				all_synced_rows.extend(result["synced_rows"])
+				removed_pick_row_names.extend(
+					row.name for row in result["removed_rows"] if getattr(row, "name", None)
+				)
 
 				inv.submit()
 				submitted.append(inv.name)
 
 				src_row = source_rows_by_inv.get(inv.name)
 				if src_row:
-					src_row.db_set("grand_total", inv.grand_total, update_modified=False)
-					src_row.db_set("status", inv.status, update_modified=False)
+					src_row.grand_total = inv.grand_total
+					src_row.status = inv.status
+					if src_row.name:
+						src_row.db_set(
+							{"grand_total": inv.grand_total, "status": inv.status},
+							update_modified=False,
+						)
+
+			self._apply_synced_pick_rows_to_self(all_synced_rows, removed_pick_row_names)
 		except Exception:
 			frappe.db.rollback(save_point=savepoint)
 			raise
@@ -793,39 +926,6 @@ class SalesInvoicePickList(Document):
 			</div>
 		</div>
 		"""
-
-
-@frappe.whitelist()
-def create_qty_editor(pick_list):
-	"""Create and pre-populate a Saved Invoice Qty Editor linked to a Sales Invoice Pick List."""
-	if not pick_list:
-		frappe.throw(_("Sales Invoice Pick List is required."), frappe.ValidationError)
-
-	pick_doc = frappe.get_doc("Sales Invoice Pick List", pick_list)
-	pick_doc.check_permission("read")
-
-	if pick_doc.docstatus == 2:
-		frappe.throw(
-			_("Cannot edit quantities from a cancelled Sales Invoice Pick List."),
-			frappe.ValidationError,
-		)
-
-	source_names = [row.sales_invoice for row in (pick_doc.source_invoices or []) if row.sales_invoice]
-	if not source_names:
-		frappe.throw(
-			_("Please add at least one saved (draft) Sales Invoice before opening the Qty Editor."),
-			frappe.ValidationError,
-		)
-
-	validate_saved_sales_invoices(source_names, company=pick_doc.company)
-
-	editor = frappe.new_doc("Saved Invoice Qty Editor")
-	editor.pick_list = pick_doc.name
-	if pick_doc.customer_filter:
-		editor.customer = pick_doc.customer_filter
-	editor.load_invoice_items(customer=editor.customer)
-	editor.insert()
-	return editor.name
 
 
 @frappe.whitelist()

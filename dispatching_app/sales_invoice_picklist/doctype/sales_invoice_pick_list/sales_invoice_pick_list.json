@@ -166,13 +166,8 @@
  ],
  "index_web_pages_for_search": 1,
  "is_submittable": 1,
- "links": [
-  {
-   "link_doctype": "Saved Invoice Qty Editor",
-   "link_fieldname": "pick_list"
-  }
- ],
- "modified": "2026-12-04 12:40:00.000000",
+ "links": [],
+ "modified": "2026-12-04 19:30:00.000000",
  "modified_by": "Administrator",
  "module": "Sales Invoice Picklist",
  "name": "Sales Invoice Pick List",

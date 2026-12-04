@@ -53,12 +53,6 @@ frappe.ui.form.on("Sales Invoice Pick List", {
 				() => sipick_build_items_summary(frm),
 				__("Actions")
 			);
-
-			frm.add_custom_button(
-				__("Edit Saved Invoice Qtys"),
-				() => sipick_open_qty_editor(frm),
-				__("Actions")
-			);
 		}
 
 		if (!frm.is_new() && frm.doc.docstatus !== 2) {
@@ -82,7 +76,23 @@ frappe.ui.form.on("Sales Invoice Pick List", {
 	},
 
 	after_save(frm) {
+		frm.refresh_field("source_invoices");
+		frm.refresh_field("items");
+		sipick_configure_items_grid(frm);
+		sipick_apply_column_filters(frm);
 		sipick_render_summary(frm);
+
+		const synced =
+			frm.doc.__onload && Array.isArray(frm.doc.__onload.synced_draft_invoices)
+				? frm.doc.__onload.synced_draft_invoices
+				: [];
+		if (synced.length) {
+			frappe.show_alert({
+				message: __("Updated Draft Sales Invoice(s): {0}", [synced.join(", ")]),
+				indicator: "green",
+			});
+			frm.doc.__onload.synced_draft_invoices = [];
+		}
 	},
 
 	company(frm) {
@@ -844,33 +854,6 @@ function sipick_build_items_summary(frm) {
 		);
 	} else {
 		run_build(null);
-	}
-}
-
-function sipick_open_qty_editor(frm) {
-	if (!frm.doc.source_invoices || !frm.doc.source_invoices.length) {
-		frappe.msgprint(__("Please add at least one saved Sales Invoice before editing quantities."));
-		return;
-	}
-
-	const proceed = () => {
-		frappe.call({
-			method: "dispatching_app.sales_invoice_picklist.doctype.sales_invoice_pick_list.sales_invoice_pick_list.create_qty_editor",
-			args: { pick_list: frm.doc.name },
-			freeze: true,
-			freeze_message: __("Opening Saved Invoice Qty Editor..."),
-			callback(r) {
-				if (r.message) {
-					frappe.set_route("Form", "Saved Invoice Qty Editor", r.message);
-				}
-			},
-		});
-	};
-
-	if (frm.doc.docstatus === 0 && (frm.is_new() || frm.is_dirty())) {
-		frm.save().then(() => proceed());
-	} else {
-		proceed();
 	}
 }
 

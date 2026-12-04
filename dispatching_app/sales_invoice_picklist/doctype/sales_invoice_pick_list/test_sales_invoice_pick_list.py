@@ -85,13 +85,19 @@ class TestSalesInvoicePickList(FrappeTestCase):
 		self.assertEqual(pick.items[0].picked_qty, 2)
 		pick.insert()
 
-		# Reducing picked_qty below qty and scanning increments picked_qty
+		# Reducing picked_qty below qty and scanning increments picked_qty; Save syncs draft SI
 		pick.items[0].picked_qty = 0
 		pick.scan_barcode_item("_Test Item")
 		self.assertEqual(pick.items[0].picked_qty, 1)
 		pick.save()
+		si.reload()
+		self.assertEqual(si.docstatus, 0)
+		self.assertEqual(si.items[0].qty, 1)
+		self.assertEqual(pick.items[0].qty, 1)
 		pick.submit()
-		self.assertEqual(pick.status, "Open")
+		self.assertEqual(pick.status, "Completed")
+		si.reload()
+		self.assertEqual(si.docstatus, 1)
 
 		# Default picked_qty == qty submits directly as Completed (using a fresh draft invoice)
 		si_ok = self._make_draft_sales_invoice(qty=2)
@@ -197,6 +203,10 @@ class TestSalesInvoicePickList(FrappeTestCase):
 		pick.items[0].picked_qty = 2
 		pick.insert()
 		pick.reload()
+		si1.reload()
+		self.assertEqual(si1.docstatus, 0)
+		self.assertEqual(si1.items[0].qty, 2)
+		self.assertEqual(pick.items[0].qty, 2)
 		self.assertEqual(pick.items[0].picked_qty, 2)
 		self.assertEqual(pick.items[1].picked_qty, 6)
 
@@ -294,6 +304,12 @@ class TestSalesInvoicePickList(FrappeTestCase):
 		pick.build_items_summary()
 		pick.items[0].picked_qty = 3
 		pick.insert()
+
+		si.reload()
+		self.assertEqual(si.docstatus, 0)
+		self.assertEqual(si.items[0].qty, 3)
+		self.assertEqual(pick.items[0].qty, 3)
+
 		pick.submit()
 
 		si.reload()
@@ -310,3 +326,85 @@ class TestSalesInvoicePickList(FrappeTestCase):
 		# Cancelling pick list stays safe even after invoice is submitted
 		pick.cancel()
 		self.assertEqual(pick.status, "Cancelled")
+
+	def test_on_update_syncs_picked_qty_and_zero_removal_to_draft_invoices(self):
+		si = frappe.get_doc(
+			{
+				"doctype": "Sales Invoice",
+				"customer": "_Test Customer",
+				"company": "_Test Company",
+				"currency": "INR",
+				"conversion_rate": 1,
+				"selling_price_list": "_Test Price List",
+				"price_list_currency": "INR",
+				"plc_conversion_rate": 1,
+				"items": [
+					{
+						"item_code": "_Test Item",
+						"qty": 5,
+						"rate": 100,
+						"warehouse": "_Test Warehouse - _TC",
+					},
+					{
+						"item_code": "_Test Item 2",
+						"qty": 4,
+						"rate": 50,
+						"warehouse": "_Test Warehouse - _TC",
+					},
+				],
+			}
+		)
+		si.insert()
+
+		pick = frappe.get_doc(
+			{
+				"doctype": "Sales Invoice Pick List",
+				"company": "_Test Company",
+				"group_same_items": 0,
+				"source_invoices": [{"sales_invoice": si.name}],
+			}
+		)
+		pick.build_items_summary()
+		pick.insert()
+
+		# 1. Updating picked_qty > 0 and saving immediately updates draft Sales Invoice and Pick List qty
+		for row in pick.items:
+			if row.item_code == "_Test Item":
+				row.picked_qty = 2
+		pick.save()
+
+		si.reload()
+		pick.reload()
+		self.assertEqual(si.docstatus, 0)
+		item1 = next(d for d in si.items if d.item_code == "_Test Item")
+		self.assertEqual(item1.qty, 2)
+		self.assertEqual(item1.amount, 200)
+		self.assertEqual(si.grand_total, 400)
+		pick_row1 = next(r for r in pick.items if r.item_code == "_Test Item")
+		self.assertEqual(pick_row1.qty, 2)
+		self.assertEqual(pick.source_invoices[0].grand_total, 400)
+
+		# 2. Setting picked_qty = 0 on one of multiple items removes it from draft Sales Invoice and Pick List
+		for row in pick.items:
+			if row.item_code == "_Test Item 2":
+				row.picked_qty = 0
+		pick.save()
+
+		si.reload()
+		pick.reload()
+		self.assertEqual([d.item_code for d in si.items], ["_Test Item"])
+		self.assertEqual([r.item_code for r in pick.items], ["_Test Item"])
+		self.assertEqual(si.grand_total, 200)
+
+		# 3. Setting picked_qty = 0 on the last remaining item raises ValidationError
+		pick.items[0].picked_qty = 0
+		with self.assertRaises(frappe.ValidationError):
+			pick.save()
+
+		# 4. Submitting the Sales Invoice externally prevents saving updates against it
+		pick.reload()
+		si.reload()
+		si.submit()
+		pick.items[0].picked_qty = 1
+		with self.assertRaises(frappe.ValidationError):
+			pick.save()
