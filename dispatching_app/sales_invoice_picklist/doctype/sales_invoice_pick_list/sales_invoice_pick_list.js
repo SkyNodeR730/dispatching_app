@@ -481,6 +481,240 @@ function sipick_open_invoice_selector(frm) {
 	const get_field_meta = (fieldname) =>
 		FILTER_FIELDS.find((f) => f.fieldname === fieldname) || FILTER_FIELDS[0];
 
+	const ac_ns = `sipick_ac_${Date.now()}_${Math.floor(Math.random() * 10000)}`;
+	const $ac_menu = $('<div class="sipick-ac-menu" style="display:none;"></div>').appendTo(document.body);
+	let ac_timer = null;
+	let ac_request_seq = 0;
+	let ac_items = [];
+	let ac_active_idx = -1;
+	let ac_target = null;
+
+	const close_ac_menu = () => {
+		clearTimeout(ac_timer);
+		ac_items = [];
+		ac_active_idx = -1;
+		ac_target = null;
+		$ac_menu.hide().empty();
+	};
+
+	const position_ac_menu = ($input) => {
+		if (!$input || !$input.length || !$input[0].getBoundingClientRect) {
+			return;
+		}
+		const rect = $input[0].getBoundingClientRect();
+		const width = Math.max(220, rect.width || 220);
+		const space_below = window.innerHeight - rect.bottom - 12;
+		const top = space_below >= 120 ? rect.bottom + 2 : Math.max(8, rect.top - 224);
+		const left = Math.max(8, Math.min(rect.left, window.innerWidth - width - 8));
+		$ac_menu.css({
+			top: `${top}px`,
+			left: `${left}px`,
+			width: `${width}px`,
+		});
+	};
+
+	const get_query_token = (raw_val, operator) => {
+		const text = String(raw_val || "");
+		if (operator === "in") {
+			const parts = text.split(",");
+			return (parts[parts.length - 1] || "").trim();
+		}
+		return text.trim();
+	};
+
+	const update_ac_active = () => {
+		const $rows = $ac_menu.find(".sipick-ac-item");
+		$rows.removeClass("is-active");
+		if (ac_active_idx >= 0 && ac_active_idx < $rows.length) {
+			const $active = $rows.eq(ac_active_idx).addClass("is-active");
+			const el = $active[0];
+			if (el && typeof el.scrollIntoView === "function") {
+				el.scrollIntoView({ block: "nearest" });
+			}
+		}
+	};
+
+	const apply_ac_selection = (item) => {
+		if (!ac_target || !item) {
+			return;
+		}
+		const { $input, state } = ac_target;
+		const chosen = item.value != null ? String(item.value) : "";
+		if (state.operator === "in") {
+			const parts = String(state.value1 || "").split(",");
+			parts.pop();
+			const prefix = parts.map((p) => p.trim()).filter(Boolean);
+			prefix.push(chosen);
+			state.value1 = prefix.join(", ");
+		} else {
+			state.value1 = chosen;
+		}
+		$input.val(state.value1);
+		close_ac_menu();
+		clearTimeout(debounce_timer);
+		load_invoices();
+	};
+
+	const render_ac_items = (items, empty_msg) => {
+		if (!ac_target) {
+			return;
+		}
+		ac_items = items || [];
+		ac_active_idx = ac_items.length ? 0 : -1;
+		if (!ac_items.length) {
+			$ac_menu
+				.html(
+					`<div class="sipick-ac-status">${frappe.utils.escape_html(
+						empty_msg || __("No matching values")
+					)}</div>`
+				)
+				.show();
+			position_ac_menu(ac_target.$input);
+			return;
+		}
+
+		const html = ac_items
+			.map((it, idx) => {
+				const primary = frappe.utils.escape_html(it.label || it.value || "");
+				const desc_html = it.description
+					? `<div class="sipick-ac-desc">${frappe.utils.escape_html(it.description)}</div>`
+					: "";
+				return `
+				<div class="sipick-ac-item${idx === ac_active_idx ? " is-active" : ""}" data-ac-idx="${idx}">
+					<div class="sipick-ac-primary">${primary}</div>
+					${desc_html}
+				</div>`;
+			})
+			.join("");
+
+		$ac_menu.html(html).show();
+		position_ac_menu(ac_target.$input);
+
+		$ac_menu.find(".sipick-ac-item").on("mousedown", function (e) {
+			e.preventDefault();
+			const idx = cint($(this).attr("data-ac-idx"));
+			if (ac_items[idx]) {
+				apply_ac_selection(ac_items[idx]);
+			}
+		});
+	};
+
+	const fetch_suggestions = ($input, state, meta) => {
+		const field_type = meta.type || "text";
+		if (field_type === "date" || field_type === "number" || state.operator === "between") {
+			close_ac_menu();
+			return;
+		}
+
+		ac_target = { $input, state, meta };
+		const query_txt = get_query_token($input.val(), state.operator);
+
+		if (field_type === "select") {
+			const select_vals = String(meta.options || "")
+				.split("\n")
+				.map((v) => v.trim())
+				.filter(Boolean);
+			const q_lower = query_txt.toLowerCase();
+			const matched = select_vals
+				.filter((v) => !q_lower || v.toLowerCase().includes(q_lower))
+				.map((v) => ({ value: v, label: __(v), description: "" }));
+			render_ac_items(matched, __("No matching options"));
+			return;
+		}
+
+		const req_id = ++ac_request_seq;
+		$ac_menu.html(`<div class="sipick-ac-status">${__("Searching...")}</div>`).show();
+		position_ac_menu($input);
+
+		if (field_type === "link" && meta.options) {
+			const link_filters =
+				meta.options === "Warehouse" && frm.doc.company
+					? { company: frm.doc.company, is_group: 0 }
+					: {};
+			frappe.call({
+				method: "frappe.desk.search.search_link",
+				args: {
+					doctype: meta.options,
+					txt: query_txt,
+					page_length: 20,
+					filters: link_filters,
+				},
+				callback(r) {
+					if (req_id !== ac_request_seq || !ac_target || ac_target.state !== state) {
+						return;
+					}
+					const raw = (r && (r.message || r.results)) || [];
+					const normalized = raw
+						.map((entry) => ({
+							value:
+								entry.value != null
+									? String(entry.value)
+									: String(entry.label || ""),
+							label:
+								entry.label != null
+									? String(entry.label)
+									: String(entry.value || ""),
+							description: entry.description ? String(entry.description) : "",
+						}))
+						.filter((entry) => entry.value);
+					render_ac_items(normalized, __("No matching {0}", [__(meta.options)]));
+				},
+			});
+			return;
+		}
+
+		frappe.call({
+			method: "dispatching_app.api.get_draft_invoice_field_suggestions",
+			args: {
+				fieldname: meta.fieldname,
+				txt: query_txt,
+				company: frm.doc.company || "",
+				limit: 20,
+			},
+			callback(r) {
+				if (req_id !== ac_request_seq || !ac_target || ac_target.state !== state) {
+					return;
+				}
+				const raw = (r && r.message) || [];
+				const normalized = raw
+					.map((entry) => ({
+						value: entry.value != null ? String(entry.value) : "",
+						label:
+							entry.label != null
+								? String(entry.label)
+								: String(entry.value || ""),
+						description: entry.description ? String(entry.description) : "",
+					}))
+					.filter((entry) => entry.value);
+				render_ac_items(normalized, __("No matching draft invoice values"));
+			},
+		});
+	};
+
+	const schedule_suggestions = ($input, state, meta) => {
+		clearTimeout(ac_timer);
+		ac_timer = setTimeout(() => fetch_suggestions($input, state, meta), 150);
+	};
+
+	$(document).on(`mousedown.${ac_ns}`, (e) => {
+		if (!$(e.target).closest(".sipick-ac-menu, .sipick-filter-val1").length) {
+			close_ac_menu();
+		}
+	});
+
+	$(window).on(`resize.${ac_ns}`, () => {
+		if (ac_target && $ac_menu.is(":visible")) {
+			position_ac_menu(ac_target.$input);
+		}
+	});
+
+	dialog.$wrapper.on(`hidden.bs.modal.${ac_ns}`, () => {
+		close_ac_menu();
+		$ac_menu.remove();
+		$(document).off(`.${ac_ns}`);
+		$(window).off(`.${ac_ns}`);
+	});
+
 	const get_active_dynamic_filters = () => {
 		const active = [];
 		dynamic_rows.forEach((row) => {
@@ -507,6 +741,7 @@ function sipick_open_invoice_selector(frm) {
 	};
 
 	const render_filter_builder = () => {
+		close_ac_menu();
 		const fb_wrapper = dialog.fields_dict.dynamic_filters_html.$wrapper;
 		const rows_html = dynamic_rows
 			.map((row) => {
@@ -547,29 +782,16 @@ function sipick_open_invoice_selector(frm) {
 						row.value2 || ""
 					)}" placeholder="${__("To")}" />
 							</div>`;
-				} else if (field_type === "select" && row.operator !== "in") {
-					const select_vals = String(meta.options || "")
-						.split("\n")
-						.map((v) => v.trim())
-						.filter(Boolean);
-					const select_opts = [
-						`<option value="">${__("Select...")}</option>`,
-						...select_vals.map(
-							(v) =>
-								`<option value="${frappe.utils.escape_html(v)}" ${
-									v === row.value1 ? "selected" : ""
-								}>${frappe.utils.escape_html(__(v))}</option>`
-						),
-					].join("");
-					value_html = `<select class="form-control sipick-filter-val1" style="width:100%; height:32px; margin:0;">${select_opts}</select>`;
 				} else {
 					const placeholder =
 						row.operator === "in"
 							? __("Comma-separated values")
-							: meta.options
-								? __("Enter {0}", [__(meta.label)])
-								: __("Value");
-					value_html = `<input type="${input_type}" ${step_attr} class="form-control sipick-filter-val1" style="width:100%; height:32px; margin:0;" value="${frappe.utils.escape_html(
+							: meta.options && field_type === "link"
+								? __("Search {0}...", [__(meta.label)])
+								: field_type === "select"
+									? __("Select {0}...", [__(meta.label)])
+									: __("Value");
+					value_html = `<input type="${input_type}" ${step_attr} autocomplete="off" class="form-control sipick-filter-val1" style="width:100%; height:32px; margin:0;" value="${frappe.utils.escape_html(
 						row.value1 || ""
 					)}" placeholder="${frappe.utils.escape_html(placeholder)}" />`;
 				}
@@ -648,9 +870,56 @@ function sipick_open_invoice_selector(frm) {
 				schedule_load();
 			});
 
-			$row.find(".sipick-filter-val1").on("input change", function () {
+			const $val1 = $row.find(".sipick-filter-val1");
+			const row_meta = get_field_meta(state.fieldname);
+			const row_type = row_meta.type || "text";
+			const supports_ac =
+				state.operator !== "between" &&
+				row_type !== "date" &&
+				row_type !== "number";
+
+			if (supports_ac) {
+				$val1.on("focus click", function () {
+					fetch_suggestions($(this), state, row_meta);
+				});
+
+				$val1.on("keydown", function (e) {
+					if (e.key === "ArrowDown") {
+						e.preventDefault();
+						if ($ac_menu.is(":visible") && ac_items.length) {
+							ac_active_idx = (ac_active_idx + 1) % ac_items.length;
+							update_ac_active();
+						} else {
+							fetch_suggestions($(this), state, row_meta);
+						}
+					} else if (e.key === "ArrowUp") {
+						if ($ac_menu.is(":visible") && ac_items.length) {
+							e.preventDefault();
+							ac_active_idx = (ac_active_idx - 1 + ac_items.length) % ac_items.length;
+							update_ac_active();
+						}
+					} else if (e.key === "Enter") {
+						if ($ac_menu.is(":visible") && ac_active_idx >= 0 && ac_items[ac_active_idx]) {
+							e.preventDefault();
+							e.stopPropagation();
+							apply_ac_selection(ac_items[ac_active_idx]);
+						}
+					} else if (e.key === "Escape") {
+						if ($ac_menu.is(":visible")) {
+							e.preventDefault();
+							e.stopPropagation();
+							close_ac_menu();
+						}
+					}
+				});
+			}
+
+			$val1.on("input change", function () {
 				state.value1 = $(this).val();
 				schedule_load();
+				if (supports_ac && $(this).is(":focus")) {
+					schedule_suggestions($(this), state, row_meta);
+				}
 			});
 
 			$row.find(".sipick-filter-val2").on("input change", function () {

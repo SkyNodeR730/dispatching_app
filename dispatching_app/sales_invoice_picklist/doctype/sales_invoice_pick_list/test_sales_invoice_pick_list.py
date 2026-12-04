@@ -1,7 +1,10 @@
 import frappe
 from frappe.tests.utils import FrappeTestCase
 
-from dispatching_app.api import get_sales_invoice_filter_fields
+from dispatching_app.api import (
+	get_draft_invoice_field_suggestions,
+	get_sales_invoice_filter_fields,
+)
 from dispatching_app.sales_invoice_picklist.doctype.sales_invoice_pick_list.sales_invoice_pick_list import (
 	add_selected_invoices_to_pick_list,
 	append_invoice_to_pick_list,
@@ -225,6 +228,26 @@ class TestSalesInvoicePickList(FrappeTestCase):
 				company="_Test Company",
 				dynamic_filters=[{"fieldname": "status", "operator": "=", "value": "Submitted"}],
 			)
+
+		name_suggestions = get_draft_invoice_field_suggestions(
+			"name",
+			txt=si_large.name[:6],
+			company="_Test Company",
+		)
+		suggested_names = [s["value"] for s in name_suggestions]
+		self.assertIn(si_large.name, suggested_names)
+		self.assertNotIn(si_sub.name, suggested_names)
+
+		cust_suggestions = get_draft_invoice_field_suggestions(
+			"customer_name",
+			txt="",
+			company="_Test Company",
+		)
+		self.assertTrue(len(cust_suggestions) >= 1)
+		self.assertEqual(len(cust_suggestions), len({s["value"].lower() for s in cust_suggestions}))
+
+		with self.assertRaises(frappe.ValidationError):
+			get_draft_invoice_field_suggestions("docstatus", company="_Test Company")
 
 		pick_dict = make_sales_invoice_pick_list(si_small.name)
 		self.assertEqual(pick_dict["source_invoices"][0]["sales_invoice"], si_small.name)

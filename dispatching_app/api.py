@@ -294,6 +294,109 @@ def get_sales_invoice_filter_fields():
 	return _build_sales_invoice_filter_fields()
 
 
+@frappe.whitelist()
+def get_draft_invoice_field_suggestions(fieldname, txt="", company=None, limit=20):
+	"""Return distinct matching suggestions from Draft (docstatus = 0) Sales Invoices for a filter field."""
+	frappe.has_permission("Sales Invoice", "read", throw=True)
+
+	fieldname = (fieldname or "").strip()
+	allowed = _get_allowed_dynamic_fields()
+	if not fieldname or fieldname not in allowed:
+		frappe.throw(
+			_("Field {0} cannot be filtered here.").format(frappe.bold(fieldname or "")),
+			frappe.ValidationError,
+		)
+
+	limit = max(1, min(cint(limit) or 20, 25))
+	query_txt = (txt or "").strip()
+	like_txt = query_txt if "%" in query_txt else f"%{query_txt}%"
+
+	filters = [["Sales Invoice", "docstatus", "=", 0]]
+	if company:
+		filters.append(["Sales Invoice", "company", "=", company])
+
+	if fieldname == "name":
+		if query_txt:
+			filters.append(["Sales Invoice", "name", "like", like_txt])
+		rows = frappe.get_list(
+			"Sales Invoice",
+			filters=filters,
+			fields=["name", "customer_name", "posting_date"],
+			order_by="posting_date desc, modified desc",
+			limit_page_length=limit,
+		)
+		out = []
+		for r in rows:
+			parts = [p for p in (r.get("customer_name"), str(r.get("posting_date") or "")) if p]
+			out.append(
+				{
+					"value": r.get("name"),
+					"label": r.get("name"),
+					"description": " \u2022 ".join(parts),
+				}
+			)
+		return out
+
+	if fieldname == "sales_person":
+		draft_names = frappe.get_list(
+			"Sales Invoice",
+			filters=filters,
+			pluck="name",
+			limit_page_length=200,
+		)
+		if not draft_names:
+			return []
+		sp_filters = {
+			"parenttype": "Sales Invoice",
+			"parent": ["in", draft_names],
+			"sales_person": ["is", "set"],
+		}
+		if query_txt:
+			sp_filters["sales_person"] = ["like", like_txt]
+		sp_rows = frappe.get_all(
+			"Sales Team",
+			filters=sp_filters,
+			fields=["sales_person"],
+			limit_page_length=limit * 3,
+		)
+		seen_ci = set()
+		out = []
+		for r in sp_rows:
+			val = (r.get("sales_person") or "").strip()
+			if not val or val.lower() in seen_ci:
+				continue
+			seen_ci.add(val.lower())
+			out.append({"value": val, "label": val, "description": ""})
+			if len(out) >= limit:
+				break
+		return out
+
+	filters.append(["Sales Invoice", fieldname, "is", "set"])
+	if query_txt:
+		filters.append(["Sales Invoice", fieldname, "like", like_txt])
+
+	rows = frappe.get_list(
+		"Sales Invoice",
+		filters=filters,
+		fields=[fieldname],
+		order_by="posting_date desc, modified desc",
+		limit_page_length=limit * 4,
+	)
+
+	seen_ci = set()
+	out = []
+	for r in rows:
+		raw_val = r.get(fieldname)
+		val = str(raw_val).strip() if raw_val is not None else ""
+		if not val or val.lower() in seen_ci:
+			continue
+		seen_ci.add(val.lower())
+		out.append({"value": val, "label": val, "description": ""})
+		if len(out) >= limit:
+			break
+	return out
+
+
 def _normalize_dynamic_operator(operator):
 	key = (operator or "").strip().lower()
 	if key not in ALLOWED_OPERATORS:
