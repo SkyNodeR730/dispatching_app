@@ -1,0 +1,10 @@
+.DS_Store
+*.pyc
+*.egg-info
+*.swp
+__pycache__/
+dist/
+build/
+.vscode/
+.pytest_cache/
+node_modules/

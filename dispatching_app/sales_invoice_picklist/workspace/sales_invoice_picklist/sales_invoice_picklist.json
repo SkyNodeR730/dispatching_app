@@ -1,0 +1,87 @@
+{
+ "charts": [],
+ "content": "[{\"id\":\"sip_hdr_1\",\"type\":\"header\",\"data\":{\"text\":\"<span class=\\\"h4\\\"><b>Sales Invoice Picklist</b></span>\",\"col\":12}},{\"id\":\"sip_sc_1\",\"type\":\"shortcut\",\"data\":{\"shortcut_name\":\"Sales Invoice Pick List\",\"col\":4}},{\"id\":\"sip_sc_2\",\"type\":\"shortcut\",\"data\":{\"shortcut_name\":\"Saved Invoice Qty Editor\",\"col\":4}},{\"id\":\"sip_sc_3\",\"type\":\"shortcut\",\"data\":{\"shortcut_name\":\"Draft Sales Invoices\",\"col\":4}},{\"id\":\"sip_spc_1\",\"type\":\"spacer\",\"data\":{\"col\":12}},{\"id\":\"sip_crd_1\",\"type\":\"card\",\"data\":{\"card_name\":\"Picklist Documents\",\"col\":6}}]",
+ "creation": "2026-12-04 10:00:00.000000",
+ "custom_blocks": [],
+ "docstatus": 0,
+ "doctype": "Workspace",
+ "for_user": "",
+ "hide_custom": 0,
+ "icon": "package",
+ "idx": 0,
+ "is_hidden": 0,
+ "label": "Sales Invoice Picklist",
+ "links": [
+  {
+   "hidden": 0,
+   "is_query_report": 0,
+   "label": "Picklist Documents",
+   "link_count": 3,
+   "onboard": 0,
+   "type": "Card Break"
+  },
+  {
+   "hidden": 0,
+   "is_query_report": 0,
+   "label": "Sales Invoice Pick List",
+   "link_to": "Sales Invoice Pick List",
+   "link_type": "DocType",
+   "onboard": 1,
+   "type": "Link"
+  },
+  {
+   "hidden": 0,
+   "is_query_report": 0,
+   "label": "Saved Invoice Qty Editor",
+   "link_to": "Saved Invoice Qty Editor",
+   "link_type": "DocType",
+   "onboard": 1,
+   "type": "Link"
+  },
+  {
+   "hidden": 0,
+   "is_query_report": 0,
+   "label": "Sales Invoice",
+   "link_to": "Sales Invoice",
+   "link_type": "DocType",
+   "onboard": 0,
+   "type": "Link"
+  }
+ ],
+ "modified": "2026-12-04 10:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "Sales Invoice Picklist",
+ "name": "Sales Invoice Picklist",
+ "number_cards": [],
+ "owner": "Administrator",
+ "parent_page": "",
+ "public": 1,
+ "quick_lists": [],
+ "roles": [],
+ "sequence_id": 25.0,
+ "shortcuts": [
+  {
+   "color": "Blue",
+   "doc_view": "List",
+   "label": "Sales Invoice Pick List",
+   "link_to": "Sales Invoice Pick List",
+   "type": "DocType"
+  },
+  {
+   "color": "Green",
+   "doc_view": "List",
+   "label": "Saved Invoice Qty Editor",
+   "link_to": "Saved Invoice Qty Editor",
+   "type": "DocType"
+  },
+  {
+   "color": "Grey",
+   "doc_view": "List",
+   "label": "Draft Sales Invoices",
+   "link_to": "Sales Invoice",
+   "stats_filter": "[[\"Sales Invoice\",\"docstatus\",\"=\",0]]",
+   "type": "DocType"
+  }
+ ],
+ "title": "Sales Invoice Picklist"
+}

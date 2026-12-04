@@ -1,0 +1,496 @@
+from collections import OrderedDict
+
+import frappe
+from frappe import _
+from frappe.model.document import Document
+from frappe.utils import cint, escape_html, flt, fmt_money
+
+from dispatching_app.api import resolve_barcode, validate_saved_sales_invoices
+
+
+class SalesInvoicePickList(Document):
+	def onload(self):
+		self.set_onload("item_summary_html", self.get_item_summary_html())
+
+	def validate(self):
+		self.validate_source_invoices()
+		self.validate_items()
+		self.set_status()
+
+	def before_submit(self):
+		self.validate_source_invoices()
+		self.validate_items()
+		if not self.items:
+			frappe.throw(
+				_("Cannot submit an empty Pick List. Add saved Sales Invoices and click Build Items Summary."),
+				frappe.ValidationError,
+			)
+		if self.prompt_user_for_warehouse:
+			missing_wh = [row.idx for row in self.items if not row.warehouse]
+			if missing_wh:
+				frappe.throw(
+					_("Warehouse is required for item row(s): {0}").format(
+						", ".join(str(idx) for idx in missing_wh)
+					),
+					frappe.ValidationError,
+				)
+
+	def on_submit(self):
+		self.set_status(update=True)
+
+	def on_cancel(self):
+		self.set_status(update=True)
+
+	def set_status(self, update=False, status=None):
+		if status:
+			target_status = status
+		elif self.docstatus == 2:
+			target_status = "Cancelled"
+		elif self.docstatus == 1:
+			if self.items and all(
+				flt(row.qty) > 0 and flt(row.picked_qty) >= flt(row.qty) for row in self.items
+			):
+				target_status = "Completed"
+			else:
+				target_status = "Open"
+		else:
+			target_status = "Draft"
+
+		self.status = target_status
+		if update:
+			self.db_set("status", target_status, update_modified=False)
+
+	def validate_source_invoices(self):
+		seen = set()
+		source_names = []
+		for row in self.source_invoices or []:
+			if not row.sales_invoice:
+				frappe.throw(
+					_("Row #{0}: Sales Invoice is required.").format(row.idx),
+					frappe.ValidationError,
+				)
+			if row.sales_invoice in seen:
+				frappe.throw(
+					_("Sales Invoice {0} is listed more than once in Source Invoices.").format(
+						frappe.bold(row.sales_invoice)
+					),
+					frappe.ValidationError,
+				)
+			seen.add(row.sales_invoice)
+			source_names.append(row.sales_invoice)
+
+		item_invoice_names = [
+			row.sales_invoice for row in (self.items or []) if row.sales_invoice
+		]
+		all_names = list(dict.fromkeys(source_names + item_invoice_names))
+		verified = validate_saved_sales_invoices(all_names, company=self.company)
+
+		for row in self.source_invoices or []:
+			inv = verified.get(row.sales_invoice)
+			if inv:
+				row.customer = inv.customer
+				row.customer_name = inv.customer_name
+				row.posting_date = inv.posting_date
+				row.grand_total = inv.grand_total
+				row.status = inv.status
+
+		return verified
+
+	def validate_items(self):
+		for row in self.items or []:
+			if flt(row.qty) <= 0:
+				frappe.throw(
+					_("Row #{0}: Qty for item {1} must be greater than 0.").format(
+						row.idx, frappe.bold(row.item_code)
+					),
+					frappe.ValidationError,
+				)
+			if flt(row.picked_qty) < 0:
+				frappe.throw(
+					_("Row #{0}: Picked Qty for item {1} cannot be negative.").format(
+						row.idx, frappe.bold(row.item_code)
+					),
+					frappe.ValidationError,
+				)
+			cf = flt(row.conversion_factor) or 1.0
+			row.conversion_factor = cf
+			row.stock_qty = flt(row.qty) * cf
+			if flt(row.picked_qty) >= flt(row.qty):
+				row.picked = 1
+			elif flt(row.picked_qty) == 0:
+				row.picked = 0
+
+	def _resolve_fallback_warehouse(self, default_warehouse=None):
+		if default_warehouse:
+			return default_warehouse
+		if self.parent_warehouse:
+			is_group = frappe.db.get_value("Warehouse", self.parent_warehouse, "is_group")
+			if not is_group:
+				return self.parent_warehouse
+		return ""
+
+	@frappe.whitelist()
+	def build_items_summary(self, default_warehouse=None):
+		"""Aggregate items from selected saved (docstatus = 0) Sales Invoices."""
+		source_names = [row.sales_invoice for row in (self.source_invoices or []) if row.sales_invoice]
+		if not source_names:
+			self.set("items", [])
+			html = self.get_item_summary_html()
+			self.set_onload("item_summary_html", html)
+			return {"items": [], "item_summary_html": html}
+
+		self.validate_source_invoices()
+		fallback_wh = self._resolve_fallback_warehouse(default_warehouse)
+		group_same = cint(self.group_same_items)
+		consider_project = cint(self.consider_project_for_item_picker)
+
+		existing_state = {}
+		for row in self.items or []:
+			if group_same:
+				key = (row.item_code, row.warehouse or "", row.uom or "")
+			else:
+				key = row.sales_invoice_item or (row.sales_invoice or "", row.item_code, row.warehouse or "", row.uom or "")
+			existing_state[key] = {
+				"picked_qty": flt(row.picked_qty),
+				"picked": cint(row.picked),
+				"batch_no": row.batch_no,
+				"serial_no": row.serial_no,
+				"serial_and_batch_bundle": row.serial_and_batch_bundle,
+			}
+
+		invoice_items = frappe.db.sql(
+			"""
+			SELECT
+				sii.name AS sales_invoice_item,
+				sii.parent AS sales_invoice,
+				sii.item_code,
+				sii.item_name,
+				sii.description,
+				sii.warehouse,
+				sii.uom,
+				sii.stock_uom,
+				sii.conversion_factor,
+				sii.qty,
+				sii.stock_qty,
+				sii.batch_no,
+				sii.serial_no,
+				sii.serial_and_batch_bundle,
+				si.project
+			FROM `tabSales Invoice Item` sii
+			INNER JOIN `tabSales Invoice` si ON si.name = sii.parent
+			WHERE si.name IN %(invoice_names)s
+				AND si.docstatus = 0
+			ORDER BY sii.parent ASC, sii.idx ASC
+			""",
+			{"invoice_names": tuple(source_names)},
+			as_dict=True,
+		)
+
+		grouped = OrderedDict()
+		for item in invoice_items:
+			warehouse = item.warehouse or fallback_wh
+			uom = item.uom or item.stock_uom
+			cf = flt(item.conversion_factor) or 1.0
+			qty = flt(item.qty)
+			stock_qty = flt(item.stock_qty) if item.stock_qty else qty * cf
+
+			if group_same:
+				key = (
+					item.item_code,
+					warehouse,
+					uom,
+					item.project if consider_project else None,
+				)
+				if key not in grouped:
+					grouped[key] = {
+						"item_code": item.item_code,
+						"item_name": item.item_name,
+						"description": item.description,
+						"warehouse": warehouse,
+						"uom": uom,
+						"stock_uom": item.stock_uom,
+						"conversion_factor": cf,
+						"qty": 0.0,
+						"stock_qty": 0.0,
+						"picked_qty": 0.0,
+						"picked": 0,
+						"batch_no": item.batch_no,
+						"serial_no": item.serial_no,
+						"serial_and_batch_bundle": item.serial_and_batch_bundle,
+						"sales_invoice": item.sales_invoice,
+						"sales_invoice_item": item.sales_invoice_item,
+						"_invoices": [],
+					}
+				entry = grouped[key]
+				entry["qty"] += qty
+				entry["stock_qty"] += stock_qty
+				if item.sales_invoice not in entry["_invoices"]:
+					entry["_invoices"].append(item.sales_invoice)
+			else:
+				row_key = item.sales_invoice_item
+				grouped[row_key] = {
+					"item_code": item.item_code,
+					"item_name": item.item_name,
+					"description": item.description,
+					"warehouse": warehouse,
+					"uom": uom,
+					"stock_uom": item.stock_uom,
+					"conversion_factor": cf,
+					"qty": qty,
+					"stock_qty": stock_qty,
+					"picked_qty": 0.0,
+					"picked": 0,
+					"batch_no": item.batch_no,
+					"serial_no": item.serial_no,
+					"serial_and_batch_bundle": item.serial_and_batch_bundle,
+					"sales_invoice": item.sales_invoice,
+					"sales_invoice_item": item.sales_invoice_item,
+					"_invoices": [item.sales_invoice],
+				}
+
+		self.set("items", [])
+		serialized_items = []
+		for entry in grouped.values():
+			inv_refs = entry.pop("_invoices")
+			entry["source_invoice_refs"] = ", ".join(inv_refs)
+			if len(inv_refs) > 1:
+				entry["sales_invoice"] = inv_refs[0]
+				entry["sales_invoice_item"] = ""
+
+			state_key = (
+				(entry["item_code"], entry["warehouse"] or "", entry["uom"] or "")
+				if group_same
+				else entry["sales_invoice_item"]
+			)
+			prev = existing_state.get(state_key)
+			if prev:
+				preserved_picked = min(flt(prev["picked_qty"]), flt(entry["qty"]))
+				entry["picked_qty"] = preserved_picked
+				entry["picked"] = 1 if (preserved_picked >= flt(entry["qty"]) and flt(entry["qty"]) > 0) else 0
+				if prev.get("batch_no") and not entry.get("batch_no"):
+					entry["batch_no"] = prev["batch_no"]
+				if prev.get("serial_no") and not entry.get("serial_no"):
+					entry["serial_no"] = prev["serial_no"]
+				if prev.get("serial_and_batch_bundle") and not entry.get("serial_and_batch_bundle"):
+					entry["serial_and_batch_bundle"] = prev["serial_and_batch_bundle"]
+
+			row = self.append("items", entry)
+			serialized_items.append(row.as_dict())
+
+		html = self.get_item_summary_html()
+		self.set_onload("item_summary_html", html)
+		return {"items": serialized_items, "item_summary_html": html}
+
+	@frappe.whitelist()
+	def scan_barcode_item(self, barcode):
+		"""Resolve a scanned barcode and increment picked_qty on the matching pick list row."""
+		if self.docstatus == 2:
+			frappe.throw(_("Cannot scan items on a cancelled Pick List."), frappe.ValidationError)
+
+		resolved = resolve_barcode(barcode)
+		if not resolved:
+			frappe.throw(
+				_("Barcode {0} did not match any Item, Batch, or Serial No.").format(
+					frappe.bold(barcode)
+				),
+				frappe.ValidationError,
+			)
+
+		item_code = resolved["item_code"]
+		matching_rows = [row for row in (self.items or []) if row.item_code == item_code]
+		if not matching_rows:
+			frappe.throw(
+				_("Item {0} from barcode {1} is not in this Pick List.").format(
+					frappe.bold(item_code), frappe.bold(barcode)
+				),
+				frappe.ValidationError,
+			)
+
+		# Prefer rows matching UOM / batch and still needing picking
+		def _score(row):
+			incomplete = 0 if flt(row.picked_qty) < flt(row.qty) else 1
+			uom_mismatch = 0 if (not resolved.get("uom") or row.uom == resolved["uom"]) else 1
+			batch_mismatch = 0 if (not resolved.get("batch_no") or row.batch_no == resolved["batch_no"]) else 1
+			return (incomplete, uom_mismatch, batch_mismatch, row.idx)
+
+		target_row = min(matching_rows, key=_score)
+		target_row.picked_qty = flt(target_row.picked_qty) + 1.0
+		target_row.picked = 1
+
+		if resolved.get("batch_no") and not target_row.batch_no:
+			target_row.batch_no = resolved["batch_no"]
+
+		if resolved.get("serial_no"):
+			existing_serials = [
+				s.strip() for s in (target_row.serial_no or "").splitlines() if s.strip()
+			]
+			if resolved["serial_no"] not in existing_serials:
+				existing_serials.append(resolved["serial_no"])
+				target_row.serial_no = "\n".join(existing_serials)
+
+		html = self.get_item_summary_html()
+		self.set_onload("item_summary_html", html)
+
+		return {
+			"row_name": target_row.name,
+			"idx": target_row.idx,
+			"item_code": target_row.item_code,
+			"item_name": target_row.item_name,
+			"qty": flt(target_row.qty),
+			"picked_qty": flt(target_row.picked_qty),
+			"picked": cint(target_row.picked),
+			"batch_no": target_row.batch_no,
+			"serial_no": target_row.serial_no,
+			"item_summary_html": html,
+		}
+
+	@frappe.whitelist()
+	def get_item_summary_html(self):
+		"""Render an HTML summary card and item-wise breakdown across selected saved Sales Invoices."""
+		source_rows = self.source_invoices or []
+		items = self.items or []
+
+		if not source_rows and not items:
+			return (
+				'<div class="sipick-empty-state">'
+				+ escape_html(_("Select saved Sales Invoices (Draft) and click Build Items Summary to view the picking breakdown."))
+				+ "</div>"
+			)
+
+		total_invoices = len({r.sales_invoice for r in source_rows if r.sales_invoice})
+		unique_skus = len({r.item_code for r in items if r.item_code})
+		total_qty = sum(flt(r.qty) for r in items)
+		total_picked = sum(flt(r.picked_qty) for r in items)
+		completion_pct = min(100.0, (total_picked / total_qty) * 100.0) if total_qty > 0 else 0.0
+		total_invoice_value = sum(flt(r.grand_total) for r in source_rows)
+		currency = frappe.get_cached_value("Company", self.company, "default_currency") if self.company else ""
+
+		rows_html = []
+		for idx, item in enumerate(items, start=1):
+			qty = flt(item.qty)
+			picked = flt(item.picked_qty)
+			remaining = max(0.0, qty - picked)
+			if qty > 0 and picked >= qty:
+				badge_cls = "sipick-badge sipick-badge-complete"
+				badge_text = _("Picked")
+			elif picked > 0:
+				badge_cls = "sipick-badge sipick-badge-partial"
+				badge_text = _("Partial")
+			else:
+				badge_cls = "sipick-badge sipick-badge-pending"
+				badge_text = _("Pending")
+
+			invoice_refs = item.source_invoice_refs or item.sales_invoice or ""
+			rows_html.append(
+				f"""
+				<tr>
+					<td>{idx}</td>
+					<td><strong>{escape_html(item.item_code or '')}</strong><br>
+						<span class="text-muted small">{escape_html(item.item_name or '')}</span>
+					</td>
+					<td>{escape_html(item.warehouse or '-')}</td>
+					<td>{escape_html(item.uom or '-')}</td>
+					<td class="text-right">{frappe.format_value(qty, {'fieldtype': 'Float'})}</td>
+					<td class="text-right">{frappe.format_value(picked, {'fieldtype': 'Float'})}</td>
+					<td class="text-right">{frappe.format_value(remaining, {'fieldtype': 'Float'})}</td>
+					<td><span class="small text-muted">{escape_html(invoice_refs)}</span></td>
+					<td><span class="{badge_cls}">{escape_html(badge_text)}</span></td>
+				</tr>
+				"""
+			)
+
+		table_body = (
+			"".join(rows_html)
+			if rows_html
+			else f'<tr><td colspan="9" class="text-center text-muted">{escape_html(_("No items built yet. Click Build Items Summary."))}</td></tr>'
+		)
+		progress_cls = "sipick-progress-bar is-complete" if completion_pct >= 100.0 else "sipick-progress-bar"
+
+		return f"""
+		<div class="sipick-summary-wrapper">
+			<div class="sipick-kpi-grid">
+				<div class="sipick-kpi-card">
+					<div class="sipick-kpi-label">{escape_html(_("Saved Invoices"))}</div>
+					<div class="sipick-kpi-value">{total_invoices}</div>
+				</div>
+				<div class="sipick-kpi-card">
+					<div class="sipick-kpi-label">{escape_html(_("Unique SKUs"))}</div>
+					<div class="sipick-kpi-value">{unique_skus}</div>
+				</div>
+				<div class="sipick-kpi-card">
+					<div class="sipick-kpi-label">{escape_html(_("Total Required Qty"))}</div>
+					<div class="sipick-kpi-value">{frappe.format_value(total_qty, {'fieldtype': 'Float'})}</div>
+				</div>
+				<div class="sipick-kpi-card">
+					<div class="sipick-kpi-label">{escape_html(_("Total Picked Qty"))}</div>
+					<div class="sipick-kpi-value">{frappe.format_value(total_picked, {'fieldtype': 'Float'})}</div>
+				</div>
+				<div class="sipick-kpi-card">
+					<div class="sipick-kpi-label">{escape_html(_("Draft Invoices Value"))}</div>
+					<div class="sipick-kpi-value">{escape_html(fmt_money(total_invoice_value, currency=currency) if currency else str(round(total_invoice_value, 2)))}</div>
+				</div>
+			</div>
+			<div class="sipick-progress-wrap">
+				<div class="sipick-progress-header">
+					<span>{escape_html(_("Picking Completion"))}</span>
+					<span><strong>{completion_pct:.1f}%</strong></span>
+				</div>
+				<div class="sipick-progress-track">
+					<div class="{progress_cls}" style="width: {completion_pct:.1f}%;"></div>
+				</div>
+			</div>
+			<div class="sipick-table-scroll">
+				<table class="sipick-summary-table">
+					<thead>
+						<tr>
+							<th>#</th>
+							<th>{escape_html(_("Item"))}</th>
+							<th>{escape_html(_("Warehouse"))}</th>
+							<th>{escape_html(_("UOM"))}</th>
+							<th class="text-right">{escape_html(_("Required Qty"))}</th>
+							<th class="text-right">{escape_html(_("Picked Qty"))}</th>
+							<th class="text-right">{escape_html(_("Remaining"))}</th>
+							<th>{escape_html(_("Saved Sales Invoices"))}</th>
+							<th>{escape_html(_("Status"))}</th>
+						</tr>
+					</thead>
+					<tbody>
+						{table_body}
+					</tbody>
+				</table>
+			</div>
+		</div>
+		"""
+
+
+@frappe.whitelist()
+def create_qty_editor(pick_list):
+	"""Create and pre-populate a Saved Invoice Qty Editor linked to a Sales Invoice Pick List."""
+	if not pick_list:
+		frappe.throw(_("Sales Invoice Pick List is required."), frappe.ValidationError)
+
+	pick_doc = frappe.get_doc("Sales Invoice Pick List", pick_list)
+	pick_doc.check_permission("read")
+
+	if pick_doc.docstatus == 2:
+		frappe.throw(
+			_("Cannot edit quantities from a cancelled Sales Invoice Pick List."),
+			frappe.ValidationError,
+		)
+
+	source_names = [row.sales_invoice for row in (pick_doc.source_invoices or []) if row.sales_invoice]
+	if not source_names:
+		frappe.throw(
+			_("Please add at least one saved (draft) Sales Invoice before opening the Qty Editor."),
+			frappe.ValidationError,
+		)
+
+	validate_saved_sales_invoices(source_names, company=pick_doc.company)
+
+	editor = frappe.new_doc("Saved Invoice Qty Editor")
+	editor.pick_list = pick_doc.name
+	if pick_doc.customer_filter:
+		editor.customer = pick_doc.customer_filter
+	editor.load_invoice_items(customer=editor.customer)
+	editor.insert()
+	return editor.name

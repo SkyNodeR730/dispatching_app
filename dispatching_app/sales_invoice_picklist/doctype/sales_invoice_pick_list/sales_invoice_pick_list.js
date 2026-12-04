@@ -1,0 +1,549 @@
+frappe.ui.form.on("Sales Invoice Pick List", {
+	setup(frm) {
+		frm.set_query("sales_invoice", "source_invoices", () => {
+			const selected = (frm.doc.source_invoices || [])
+				.map((r) => r.sales_invoice)
+				.filter(Boolean);
+			const filters = {
+				company: frm.doc.company || undefined,
+				customer: frm.doc.customer_filter || undefined,
+				exclude_invoices: selected,
+			};
+			return {
+				query: "dispatching_app.api.saved_sales_invoice_query",
+				filters,
+			};
+		});
+
+		frm.set_query("parent_warehouse", () => ({
+			filters: {
+				company: frm.doc.company,
+			},
+		}));
+
+		frm.set_query("warehouse", "items", () => ({
+			filters: {
+				company: frm.doc.company,
+				is_group: 0,
+			},
+		}));
+	},
+
+	refresh(frm) {
+		sipick_render_summary(frm);
+
+		if (frm.doc.docstatus === 0) {
+			frm.add_custom_button(
+				__("Get Saved Sales Invoices"),
+				() => sipick_open_invoice_selector(frm),
+				__("Actions")
+			);
+
+			frm.add_custom_button(
+				__("Build Items Summary"),
+				() => sipick_build_items_summary(frm),
+				__("Actions")
+			);
+		}
+
+		if (frm.doc.docstatus !== 2) {
+			frm.add_custom_button(
+				__("Edit Saved Invoice Qtys"),
+				() => sipick_open_qty_editor(frm),
+				__("Actions")
+			);
+		}
+	},
+
+	company(frm) {
+		if (frm.doc.source_invoices && frm.doc.source_invoices.length) {
+			frappe.show_alert({
+				message: __("Company changed. Ensure all source Sales Invoices belong to {0}.", [frm.doc.company]),
+				indicator: "orange",
+			});
+		}
+	},
+
+	scan_barcode(frm) {
+		const barcode = (frm.doc.scan_barcode || "").trim();
+		if (!barcode) {
+			return;
+		}
+		if (!frm.doc.items || !frm.doc.items.length) {
+			frappe.msgprint(__("Please build the items list before scanning barcodes."));
+			frm.set_value("scan_barcode", "");
+			return;
+		}
+
+		frm.call({
+			method: "scan_barcode_item",
+			doc: frm.doc,
+			args: { barcode },
+			callback(r) {
+				frm.set_value("scan_barcode", "");
+				if (r.message) {
+					const matched = r.message;
+					const target = (frm.doc.items || []).find(
+						(row) => row.idx === matched.idx || (matched.row_name && row.name === matched.row_name)
+					);
+					if (target) {
+						target.picked_qty = matched.picked_qty;
+						target.picked = matched.picked;
+						if (matched.batch_no) {
+							target.batch_no = matched.batch_no;
+						}
+						if (matched.serial_no) {
+							target.serial_no = matched.serial_no;
+						}
+						frm.refresh_field("items");
+						frm.dirty();
+					}
+					if (matched.item_summary_html) {
+						frm.fields_dict.item_summary_html.$wrapper.html(matched.item_summary_html);
+					} else {
+						sipick_render_summary(frm);
+					}
+					frappe.show_alert({
+						message: __("Picked {0}: {1} / {2}", [
+							matched.item_code,
+							matched.picked_qty,
+							matched.qty,
+						]),
+						indicator: "green",
+					});
+				}
+				setTimeout(() => {
+					const input = frm.fields_dict.scan_barcode && frm.fields_dict.scan_barcode.$input;
+					if (input) {
+						input.focus();
+					}
+				}, 50);
+			},
+		});
+	},
+});
+
+frappe.ui.form.on("Sales Invoice Pick List Source", {
+	sales_invoice(frm, cdt, cdn) {
+		const row = locals[cdt][cdn];
+		if (!row.sales_invoice) {
+			return;
+		}
+		const duplicates = (frm.doc.source_invoices || []).filter(
+			(r) => r.name !== row.name && r.sales_invoice === row.sales_invoice
+		);
+		if (duplicates.length) {
+			frappe.msgprint(__("Sales Invoice {0} is already added.", [row.sales_invoice]));
+			frappe.model.set_value(cdt, cdn, "sales_invoice", "");
+		}
+	},
+});
+
+frappe.ui.form.on("Sales Invoice Pick List Item", {
+	qty(frm, cdt, cdn) {
+		const row = locals[cdt][cdn];
+		const cf = flt(row.conversion_factor) || 1.0;
+		frappe.model.set_value(cdt, cdn, "stock_qty", flt(row.qty) * cf);
+		sipick_sync_picked_flag(frm, cdt, cdn);
+		sipick_render_summary(frm);
+	},
+
+	conversion_factor(frm, cdt, cdn) {
+		const row = locals[cdt][cdn];
+		const cf = flt(row.conversion_factor) || 1.0;
+		frappe.model.set_value(cdt, cdn, "stock_qty", flt(row.qty) * cf);
+	},
+
+	picked_qty(frm, cdt, cdn) {
+		sipick_sync_picked_flag(frm, cdt, cdn);
+		sipick_render_summary(frm);
+	},
+
+	picked(frm, cdt, cdn) {
+		const row = locals[cdt][cdn];
+		if (cint(row.picked) && flt(row.picked_qty) === 0 && flt(row.qty) > 0) {
+			frappe.model.set_value(cdt, cdn, "picked_qty", flt(row.qty));
+		} else if (!cint(row.picked) && flt(row.picked_qty) > 0) {
+			frappe.model.set_value(cdt, cdn, "picked_qty", 0);
+		}
+		sipick_render_summary(frm);
+	},
+
+	items_remove(frm) {
+		sipick_render_summary(frm);
+	},
+});
+
+function sipick_sync_picked_flag(frm, cdt, cdn) {
+	const row = locals[cdt][cdn];
+	const should_be_picked = flt(row.qty) > 0 && flt(row.picked_qty) >= flt(row.qty) ? 1 : 0;
+	if (cint(row.picked) !== should_be_picked) {
+		frappe.model.set_value(cdt, cdn, "picked", should_be_picked);
+	}
+}
+
+function sipick_open_invoice_selector(frm) {
+	if (!frm.doc.company) {
+		frappe.msgprint(__("Please select a Company first."));
+		return;
+	}
+
+	const existing = (frm.doc.source_invoices || [])
+		.map((r) => r.sales_invoice)
+		.filter(Boolean);
+
+	const dialog = new frappe.ui.Dialog({
+		title: __("Get Saved Sales Invoices (Draft Only)"),
+		size: "large",
+		fields: [
+			{
+				fieldname: "customer",
+				fieldtype: "Link",
+				label: __("Customer"),
+				options: "Customer",
+				default: frm.doc.customer_filter || "",
+			},
+			{
+				fieldtype: "Column Break",
+			},
+			{
+				fieldname: "from_date",
+				fieldtype: "Date",
+				label: __("From Posting Date"),
+			},
+			{
+				fieldtype: "Column Break",
+			},
+			{
+				fieldname: "to_date",
+				fieldtype: "Date",
+				label: __("To Posting Date"),
+			},
+			{
+				fieldtype: "Section Break",
+			},
+			{
+				fieldname: "invoice_list_html",
+				fieldtype: "HTML",
+			},
+		],
+		primary_action_label: __("Add Selected Invoices"),
+		primary_action() {
+			const checked = dialog.$wrapper
+				.find("input.sipick-inv-check:checked")
+				.map((_, el) => $(el).data("name"))
+				.get();
+
+			if (!checked.length) {
+				frappe.msgprint(__("Please select at least one saved Sales Invoice."));
+				return;
+			}
+
+			const rows_by_name = dialog._invoice_map || {};
+			checked.forEach((inv_name) => {
+				const inv = rows_by_name[inv_name];
+				if (inv && !existing.includes(inv.name)) {
+					const child = frm.add_child("source_invoices");
+					child.sales_invoice = inv.name;
+					child.customer = inv.customer;
+					child.customer_name = inv.customer_name;
+					child.posting_date = inv.posting_date;
+					child.grand_total = inv.grand_total;
+					child.status = inv.status;
+					existing.push(inv.name);
+				}
+			});
+
+			frm.refresh_field("source_invoices");
+			frm.dirty();
+			dialog.hide();
+			sipick_build_items_summary(frm);
+		},
+	});
+
+	const load_invoices = () => {
+		const values = dialog.get_values() || {};
+		frappe.call({
+			method: "dispatching_app.api.get_saved_sales_invoices",
+			args: {
+				company: frm.doc.company,
+				customer: values.customer || null,
+				from_date: values.from_date || null,
+				to_date: values.to_date || null,
+				exclude_invoices: existing,
+			},
+			callback(r) {
+				const list = r.message || [];
+				dialog._invoice_map = {};
+				list.forEach((inv) => {
+					dialog._invoice_map[inv.name] = inv;
+				});
+
+				const wrapper = dialog.fields_dict.invoice_list_html.$wrapper;
+				if (!list.length) {
+					wrapper.html(
+						`<div class="text-muted text-center" style="padding: 16px;">${__(
+							"No matching saved (draft) Sales Invoices found."
+						)}</div>`
+					);
+					return;
+				}
+
+				const rows = list
+					.map(
+						(inv) => `
+						<tr>
+							<td><input type="checkbox" class="sipick-inv-check" data-name="${frappe.utils.escape_html(inv.name)}" /></td>
+							<td><strong>${frappe.utils.escape_html(inv.name)}</strong></td>
+							<td>${frappe.utils.escape_html(inv.customer_name || inv.customer || "")}</td>
+							<td>${frappe.datetime.str_to_user(inv.posting_date || "")}</td>
+							<td class="text-right">${format_currency(inv.grand_total)}</td>
+							<td><span class="indicator-pill gray">${frappe.utils.escape_html(inv.status || "Draft")}</span></td>
+						</tr>`
+					)
+					.join("");
+
+				wrapper.html(`
+					<div style="max-height: 320px; overflow-y: auto; border: 1px solid var(--border-color); border-radius: 6px;">
+						<table class="table table-bordered table-hover" style="margin-bottom: 0; font-size: 12.5px;">
+							<thead>
+								<tr>
+									<th style="width: 34px;"><input type="checkbox" class="sipick-inv-check-all" /></th>
+									<th>${__("Sales Invoice")}</th>
+									<th>${__("Customer")}</th>
+									<th>${__("Posting Date")}</th>
+									<th class="text-right">${__("Grand Total")}</th>
+									<th>${__("Status")}</th>
+								</tr>
+							</thead>
+							<tbody>${rows}</tbody>
+						</table>
+					</div>
+				`);
+
+				wrapper.find(".sipick-inv-check-all").on("change", function () {
+					wrapper.find("input.sipick-inv-check").prop("checked", this.checked);
+				});
+			},
+		});
+	};
+
+	["customer", "from_date", "to_date"].forEach((fname) => {
+		dialog.fields_dict[fname].$input.on("change", () => load_invoices());
+	});
+
+	dialog.show();
+	load_invoices();
+}
+
+function sipick_build_items_summary(frm) {
+	if (!frm.doc.source_invoices || !frm.doc.source_invoices.length) {
+		frappe.msgprint(__("Please add at least one saved Sales Invoice in Source Invoices."));
+		return;
+	}
+
+	const run_build = (default_warehouse) => {
+		frm.call({
+			method: "build_items_summary",
+			doc: frm.doc,
+			args: { default_warehouse: default_warehouse || null },
+			freeze: true,
+			freeze_message: __("Building items summary from saved Sales Invoices..."),
+			callback(r) {
+				if (r.message) {
+					frm.clear_table("items");
+					(r.message.items || []).forEach((row) => {
+						const child = frm.add_child("items");
+						Object.assign(child, row);
+					});
+					frm.refresh_field("items");
+					frm.dirty();
+					if (r.message.item_summary_html) {
+						frm.fields_dict.item_summary_html.$wrapper.html(r.message.item_summary_html);
+					} else {
+						sipick_render_summary(frm);
+					}
+					frappe.show_alert({
+						message: __("Built {0} item row(s) from saved Sales Invoices.", [
+							(r.message.items || []).length,
+						]),
+						indicator: "green",
+					});
+				}
+			},
+		});
+	};
+
+	if (cint(frm.doc.prompt_user_for_warehouse) && !frm.doc.parent_warehouse) {
+		frappe.prompt(
+			[
+				{
+					fieldname: "warehouse",
+					fieldtype: "Link",
+					label: __("Default Warehouse"),
+					options: "Warehouse",
+					reqd: 1,
+					get_query: () => ({
+						filters: { company: frm.doc.company, is_group: 0 },
+					}),
+				},
+			],
+			(values) => run_build(values.warehouse),
+			__("Select Warehouse"),
+			__("Build Summary")
+		);
+	} else {
+		run_build(null);
+	}
+}
+
+function sipick_open_qty_editor(frm) {
+	if (!frm.doc.source_invoices || !frm.doc.source_invoices.length) {
+		frappe.msgprint(__("Please add at least one saved Sales Invoice before editing quantities."));
+		return;
+	}
+
+	const proceed = () => {
+		frappe.call({
+			method: "dispatching_app.sales_invoice_picklist.doctype.sales_invoice_pick_list.sales_invoice_pick_list.create_qty_editor",
+			args: { pick_list: frm.doc.name },
+			freeze: true,
+			freeze_message: __("Opening Saved Invoice Qty Editor..."),
+			callback(r) {
+				if (r.message) {
+					frappe.set_route("Form", "Saved Invoice Qty Editor", r.message);
+				}
+			},
+		});
+	};
+
+	if (frm.doc.docstatus === 0 && (frm.is_new() || frm.is_dirty())) {
+		frm.save().then(() => proceed());
+	} else {
+		proceed();
+	}
+}
+
+function sipick_render_summary(frm) {
+	const wrapper = frm.fields_dict.item_summary_html && frm.fields_dict.item_summary_html.$wrapper;
+	if (!wrapper) {
+		return;
+	}
+
+	if (!frm.is_dirty() && frm.doc.__onload && frm.doc.__onload.item_summary_html) {
+		wrapper.html(frm.doc.__onload.item_summary_html);
+		return;
+	}
+
+	const sources = (frm.doc.source_invoices || []).filter((r) => r.sales_invoice);
+	const items = frm.doc.items || [];
+
+	if (!sources.length && !items.length) {
+		wrapper.html(
+			`<div class="sipick-empty-state">${__(
+				"Select saved Sales Invoices (Draft) and click Build Items Summary to view the picking breakdown."
+			)}</div>`
+		);
+		return;
+	}
+
+	const invoice_count = new Set(sources.map((r) => r.sales_invoice)).size;
+	const sku_count = new Set(items.map((r) => r.item_code).filter(Boolean)).size;
+	const total_qty = items.reduce((acc, r) => acc + flt(r.qty), 0);
+	const total_picked = items.reduce((acc, r) => acc + flt(r.picked_qty), 0);
+	const pct = total_qty > 0 ? Math.min(100, (total_picked / total_qty) * 100) : 0;
+	const total_value = sources.reduce((acc, r) => acc + flt(r.grand_total), 0);
+
+	const rows_html = items
+		.map((item, index) => {
+			const qty = flt(item.qty);
+			const picked = flt(item.picked_qty);
+			const remaining = Math.max(0, qty - picked);
+			let badge_cls = "sipick-badge sipick-badge-pending";
+			let badge_text = __("Pending");
+			if (qty > 0 && picked >= qty) {
+				badge_cls = "sipick-badge sipick-badge-complete";
+				badge_text = __("Picked");
+			} else if (picked > 0) {
+				badge_cls = "sipick-badge sipick-badge-partial";
+				badge_text = __("Partial");
+			}
+			const refs = item.source_invoice_refs || item.sales_invoice || "";
+			return `
+				<tr>
+					<td>${index + 1}</td>
+					<td><strong>${frappe.utils.escape_html(item.item_code || "")}</strong><br>
+						<span class="text-muted small">${frappe.utils.escape_html(item.item_name || "")}</span>
+					</td>
+					<td>${frappe.utils.escape_html(item.warehouse || "-")}</td>
+					<td>${frappe.utils.escape_html(item.uom || "-")}</td>
+					<td class="text-right">${flt(qty, 3)}</td>
+					<td class="text-right">${flt(picked, 3)}</td>
+					<td class="text-right">${flt(remaining, 3)}</td>
+					<td><span class="small text-muted">${frappe.utils.escape_html(refs)}</span></td>
+					<td><span class="${badge_cls}">${badge_text}</span></td>
+				</tr>
+			`;
+		})
+		.join("");
+
+	const body =
+		rows_html ||
+		`<tr><td colspan="9" class="text-center text-muted">${__(
+			"No items built yet. Click Build Items Summary."
+		)}</td></tr>`;
+
+	wrapper.html(`
+		<div class="sipick-summary-wrapper">
+			<div class="sipick-kpi-grid">
+				<div class="sipick-kpi-card">
+					<div class="sipick-kpi-label">${__("Saved Invoices")}</div>
+					<div class="sipick-kpi-value">${invoice_count}</div>
+				</div>
+				<div class="sipick-kpi-card">
+					<div class="sipick-kpi-label">${__("Unique SKUs")}</div>
+					<div class="sipick-kpi-value">${sku_count}</div>
+				</div>
+				<div class="sipick-kpi-card">
+					<div class="sipick-kpi-label">${__("Total Required Qty")}</div>
+					<div class="sipick-kpi-value">${flt(total_qty, 3)}</div>
+				</div>
+				<div class="sipick-kpi-card">
+					<div class="sipick-kpi-label">${__("Total Picked Qty")}</div>
+					<div class="sipick-kpi-value">${flt(total_picked, 3)}</div>
+				</div>
+				<div class="sipick-kpi-card">
+					<div class="sipick-kpi-label">${__("Draft Invoices Value")}</div>
+					<div class="sipick-kpi-value">${format_currency(total_value)}</div>
+				</div>
+			</div>
+			<div class="sipick-progress-wrap">
+				<div class="sipick-progress-header">
+					<span>${__("Picking Completion")}</span>
+					<span><strong>${pct.toFixed(1)}%</strong></span>
+				</div>
+				<div class="sipick-progress-track">
+					<div class="sipick-progress-bar ${pct >= 100 ? "is-complete" : ""}" style="width: ${pct.toFixed(1)}%;"></div>
+				</div>
+			</div>
+			<div class="sipick-table-scroll">
+				<table class="sipick-summary-table">
+					<thead>
+						<tr>
+							<th>#</th>
+							<th>${__("Item")}</th>
+							<th>${__("Warehouse")}</th>
+							<th>${__("UOM")}</th>
+							<th class="text-right">${__("Required Qty")}</th>
+							<th class="text-right">${__("Picked Qty")}</th>
+							<th class="text-right">${__("Remaining")}</th>
+							<th>${__("Saved Sales Invoices")}</th>
+							<th>${__("Status")}</th>
+						</tr>
+					</thead>
+					<tbody>${body}</tbody>
+				</table>
+			</div>
+		</div>
+	`);
+}
