@@ -31,6 +31,10 @@ frappe.ui.form.on("Sales Invoice Pick List", {
 		sipick_configure_items_grid(frm);
 	},
 
+	onload(frm) {
+		sipick_configure_items_grid(frm);
+	},
+
 	refresh(frm) {
 		sipick_configure_items_grid(frm);
 		sipick_setup_column_filters(frm);
@@ -70,6 +74,11 @@ frappe.ui.form.on("Sales Invoice Pick List", {
 				__("Print / PDF")
 			);
 		}
+	},
+
+	items_on_form_rendered(frm) {
+		sipick_configure_items_grid(frm);
+		sipick_lock_open_row_qty_fields(frm);
 	},
 
 	after_save(frm) {
@@ -161,6 +170,10 @@ frappe.ui.form.on("Sales Invoice Pick List Source", {
 });
 
 frappe.ui.form.on("Sales Invoice Pick List Item", {
+	form_render(frm) {
+		sipick_lock_open_row_qty_fields(frm);
+	},
+
 	items_add(frm, cdt, cdn) {
 		const row = locals[cdt][cdn];
 		if (
@@ -245,24 +258,69 @@ function sipick_fetch_row_stock_qty(frm, cdt, cdn) {
 }
 
 function sipick_configure_items_grid(frm) {
-	if (frm._items_grid_configured) {
-		return;
-	}
 	const grid = frm.fields_dict.items && frm.fields_dict.items.grid;
 	if (!grid) {
 		return;
 	}
-	frm._items_grid_configured = true;
-	const df_picked = frappe.meta.get_docfield("Sales Invoice Pick List Item", "picked", frm.doc.name);
-	if (df_picked) {
-		df_picked.in_list_view = 0;
-		df_picked.hidden = 1;
-		df_picked.read_only = 1;
+
+	const is_draft = cint(frm.doc.docstatus) === 0;
+	const field_rules = [
+		{ fieldname: "picked", props: { in_list_view: 0, hidden: 1, read_only: 1 } },
+		{ fieldname: "stock_qty", props: { in_list_view: 1, read_only: 1 } },
+		{ fieldname: "qty", props: { in_list_view: 1, read_only: 1 } },
+		{
+			fieldname: "picked_qty",
+			props: is_draft ? { in_list_view: 1, read_only: 0 } : { in_list_view: 1 },
+		},
+	];
+
+	field_rules.forEach(({ fieldname, props }) => {
+		const meta_df = frappe.meta.get_docfield("Sales Invoice Pick List Item", fieldname, frm.doc.name);
+		if (meta_df) {
+			Object.keys(props).forEach((prop) => {
+				meta_df[prop] = props[prop];
+			});
+		}
+		const col = grid.get_docfield && grid.get_docfield(fieldname);
+		if (col) {
+			Object.keys(props).forEach((prop) => {
+				if (cint(col[prop]) !== cint(props[prop])) {
+					grid.update_docfield_property(fieldname, prop, props[prop]);
+				}
+			});
+		}
+	});
+}
+
+function sipick_lock_open_row_qty_fields(frm) {
+	const grid = frm.fields_dict.items && frm.fields_dict.items.grid;
+	const fields_dict =
+		grid &&
+		grid.open_grid_row &&
+		grid.open_grid_row.grid_form &&
+		grid.open_grid_row.grid_form.fields_dict;
+	if (!fields_dict) {
+		return;
 	}
-	const picked_col = grid.get_docfield && grid.get_docfield("picked");
-	if (picked_col && (picked_col.in_list_view !== 0 || picked_col.hidden !== 1)) {
-		grid.update_docfield_property("picked", "in_list_view", 0);
-		grid.update_docfield_property("picked", "hidden", 1);
+
+	["stock_qty", "qty"].forEach((fieldname) => {
+		const field = fields_dict[fieldname];
+		if (field && field.df) {
+			field.df.read_only = 1;
+			if (typeof field.refresh === "function") {
+				field.refresh();
+			}
+		}
+	});
+
+	if (cint(frm.doc.docstatus) === 0) {
+		const picked_field = fields_dict.picked_qty;
+		if (picked_field && picked_field.df && cint(picked_field.df.read_only) !== 0) {
+			picked_field.df.read_only = 0;
+			if (typeof picked_field.refresh === "function") {
+				picked_field.refresh();
+			}
+		}
 	}
 }
 
