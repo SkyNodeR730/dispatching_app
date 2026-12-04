@@ -27,9 +27,12 @@ frappe.ui.form.on("Sales Invoice Pick List", {
 				is_group: 0,
 			},
 		}));
+
+		sipick_configure_items_grid(frm);
 	},
 
 	refresh(frm) {
+		sipick_configure_items_grid(frm);
 		sipick_render_summary(frm);
 
 		if (frm.doc.docstatus === 0) {
@@ -140,11 +143,21 @@ frappe.ui.form.on("Sales Invoice Pick List Source", {
 });
 
 frappe.ui.form.on("Sales Invoice Pick List Item", {
+	items_add(frm, cdt, cdn) {
+		const row = locals[cdt][cdn];
+		if (
+			flt(row.qty) > 0 &&
+			(row.picked_qty === undefined || row.picked_qty === null || row.picked_qty === "")
+		) {
+			frappe.model.set_value(cdt, cdn, "picked_qty", flt(row.qty));
+		}
+	},
+
 	qty(frm, cdt, cdn) {
 		const row = locals[cdt][cdn];
 		const cf = flt(row.conversion_factor) || 1.0;
 		frappe.model.set_value(cdt, cdn, "stock_qty", flt(row.qty) * cf);
-		sipick_sync_picked_flag(frm, cdt, cdn);
+		frappe.model.set_value(cdt, cdn, "picked_qty", flt(row.qty));
 		sipick_render_summary(frm);
 	},
 
@@ -155,16 +168,17 @@ frappe.ui.form.on("Sales Invoice Pick List Item", {
 	},
 
 	picked_qty(frm, cdt, cdn) {
-		sipick_sync_picked_flag(frm, cdt, cdn);
-		sipick_render_summary(frm);
-	},
-
-	picked(frm, cdt, cdn) {
 		const row = locals[cdt][cdn];
-		if (cint(row.picked) && flt(row.picked_qty) === 0 && flt(row.qty) > 0) {
-			frappe.model.set_value(cdt, cdn, "picked_qty", flt(row.qty));
-		} else if (!cint(row.picked) && flt(row.picked_qty) > 0) {
+		if (flt(row.picked_qty) < 0) {
+			frappe.show_alert({
+				message: __("Picked Qty cannot be negative. Resetting to 0."),
+				indicator: "red",
+			});
 			frappe.model.set_value(cdt, cdn, "picked_qty", 0);
+		}
+		const is_ok = flt(row.qty) > 0 && flt(row.picked_qty) >= flt(row.qty) ? 1 : 0;
+		if (cint(row.picked) !== is_ok) {
+			row.picked = is_ok;
 		}
 		sipick_render_summary(frm);
 	},
@@ -174,12 +188,21 @@ frappe.ui.form.on("Sales Invoice Pick List Item", {
 	},
 });
 
-function sipick_sync_picked_flag(frm, cdt, cdn) {
-	const row = locals[cdt][cdn];
-	const should_be_picked = flt(row.qty) > 0 && flt(row.picked_qty) >= flt(row.qty) ? 1 : 0;
-	if (cint(row.picked) !== should_be_picked) {
-		frappe.model.set_value(cdt, cdn, "picked", should_be_picked);
+function sipick_configure_items_grid(frm) {
+	const grid = frm.fields_dict.items && frm.fields_dict.items.grid;
+	if (!grid) {
+		return;
 	}
+	const df_picked = frappe.meta.get_docfield("Sales Invoice Pick List Item", "picked", frm.doc.name);
+	if (df_picked) {
+		df_picked.in_list_view = 0;
+		df_picked.hidden = 1;
+		df_picked.read_only = 1;
+	}
+	grid.update_docfield_property("picked", "in_list_view", 0);
+	grid.update_docfield_property("picked", "hidden", 1);
+	grid.update_docfield_property("picked_qty", "in_list_view", 1);
+	grid.update_docfield_property("picked_qty", "read_only", 0);
 }
 
 function sipick_open_invoice_selector(frm) {
@@ -192,6 +215,30 @@ function sipick_open_invoice_selector(frm) {
 		.map((r) => r.sales_invoice)
 		.filter(Boolean);
 
+	const FILTER_FIELDS = [
+		{ fieldname: "name", label: __("ID"), type: "text" },
+		{ fieldname: "customer", label: __("Customer"), type: "text" },
+		{ fieldname: "customer_name", label: __("Customer Name"), type: "text" },
+		{ fieldname: "posting_date", label: __("Posting Date"), type: "date" },
+		{ fieldname: "grand_total", label: __("Grand Total"), type: "number" },
+		{ fieldname: "territory", label: __("Territory"), type: "text" },
+		{ fieldname: "sales_person", label: __("Sales Person"), type: "text" },
+	];
+
+	const FILTER_OPERATORS = [
+		{ value: "=", label: __("Equals") },
+		{ value: "!=", label: __("Not Equals") },
+		{ value: "like", label: __("Like") },
+		{ value: "in", label: __("In") },
+		{ value: "between", label: __("Between") },
+		{ value: ">", label: ">" },
+		{ value: "<", label: "<" },
+		{ value: ">=", label: ">=" },
+		{ value: "<=", label: "<=" },
+	];
+
+	const dynamic_rows = [];
+	let row_seq = 0;
 	let debounce_timer = null;
 	let request_seq = 0;
 
@@ -205,6 +252,26 @@ function sipick_open_invoice_selector(frm) {
 		size: "large",
 		fields: [
 			{
+				fieldname: "invoice_name",
+				fieldtype: "Data",
+				label: __("Sales Invoice"),
+				onchange: () => schedule_load(),
+			},
+			{
+				fieldtype: "Column Break",
+			},
+			{
+				fieldname: "company",
+				fieldtype: "Link",
+				label: __("Company"),
+				options: "Company",
+				default: frm.doc.company,
+				read_only: 1,
+			},
+			{
+				fieldtype: "Column Break",
+			},
+			{
 				fieldname: "customer",
 				fieldtype: "Link",
 				label: __("Customer"),
@@ -213,22 +280,11 @@ function sipick_open_invoice_selector(frm) {
 				onchange: () => schedule_load(),
 			},
 			{
-				fieldtype: "Column Break",
+				fieldtype: "Section Break",
 			},
 			{
-				fieldname: "from_date",
-				fieldtype: "Date",
-				label: __("From Posting Date"),
-				onchange: () => schedule_load(),
-			},
-			{
-				fieldtype: "Column Break",
-			},
-			{
-				fieldname: "to_date",
-				fieldtype: "Date",
-				label: __("To Posting Date"),
-				onchange: () => schedule_load(),
+				fieldname: "dynamic_filters_html",
+				fieldtype: "HTML",
 			},
 			{
 				fieldtype: "Section Break",
@@ -289,6 +345,163 @@ function sipick_open_invoice_selector(frm) {
 		},
 	});
 
+	const get_field_meta = (fieldname) =>
+		FILTER_FIELDS.find((f) => f.fieldname === fieldname) || FILTER_FIELDS[0];
+
+	const get_active_dynamic_filters = () => {
+		const active = [];
+		dynamic_rows.forEach((row) => {
+			if (!row.fieldname || !row.operator) {
+				return;
+			}
+			if (row.operator === "between") {
+				if (row.value1 !== "" && row.value2 !== "") {
+					active.push({
+						fieldname: row.fieldname,
+						operator: row.operator,
+						value: [row.value1, row.value2],
+					});
+				}
+			} else if (row.value1 !== "" && row.value1 !== null && row.value1 !== undefined) {
+				active.push({
+					fieldname: row.fieldname,
+					operator: row.operator,
+					value: row.value1,
+				});
+			}
+		});
+		return active;
+	};
+
+	const render_filter_builder = () => {
+		const fb_wrapper = dialog.fields_dict.dynamic_filters_html.$wrapper;
+		const rows_html = dynamic_rows
+			.map((row) => {
+				const meta = get_field_meta(row.fieldname);
+				const input_type = meta.type || "text";
+				const step_attr = input_type === "number" ? 'step="any"' : "";
+
+				const field_opts = FILTER_FIELDS.map(
+					(f) =>
+						`<option value="${f.fieldname}" ${
+							f.fieldname === row.fieldname ? "selected" : ""
+						}>${frappe.utils.escape_html(f.label)}</option>`
+				).join("");
+
+				const op_opts = FILTER_OPERATORS.map(
+					(op) =>
+						`<option value="${op.value}" ${
+							op.value === row.operator ? "selected" : ""
+						}>${frappe.utils.escape_html(op.label)}</option>`
+				).join("");
+
+				const value_html =
+					row.operator === "between"
+						? `<div class="sipick-filter-between">
+								<input type="${input_type}" ${step_attr} class="form-control input-xs sipick-filter-val1" value="${frappe.utils.escape_html(
+							row.value1 || ""
+						)}" placeholder="${__("From")}" />
+								<input type="${input_type}" ${step_attr} class="form-control input-xs sipick-filter-val2" value="${frappe.utils.escape_html(
+							row.value2 || ""
+						)}" placeholder="${__("To")}" />
+							</div>`
+						: `<input type="${input_type}" ${step_attr} class="form-control input-xs sipick-filter-val1" value="${frappe.utils.escape_html(
+								row.value1 || ""
+						  )}" placeholder="${
+								row.operator === "in"
+									? __("Comma-separated values")
+									: __("Value")
+						  }" />`;
+
+				return `
+				<div class="sipick-filter-row" data-row-id="${row.id}">
+					<select class="form-control input-xs sipick-filter-field">${field_opts}</select>
+					<select class="form-control input-xs sipick-filter-op">${op_opts}</select>
+					<div class="sipick-filter-value-wrap">${value_html}</div>
+					<button type="button" class="btn btn-xs btn-default sipick-filter-remove" title="${__(
+						"Remove Filter"
+					)}">&times;</button>
+				</div>`;
+			})
+			.join("");
+
+		fb_wrapper.html(`
+			<div class="sipick-filter-builder">
+				${rows_html ? `<div class="sipick-filter-rows">${rows_html}</div>` : ""}
+				<div class="sipick-filter-actions">
+					<button type="button" class="btn btn-xs btn-default sipick-add-filter-btn">
+						+ ${__("Add a Filter")}
+					</button>
+					<button type="button" class="btn btn-xs btn-default sipick-clear-filters-btn">
+						${__("Clear Filters")}
+					</button>
+				</div>
+			</div>
+		`);
+
+		fb_wrapper.find(".sipick-add-filter-btn").on("click", () => {
+			dynamic_rows.push({
+				id: ++row_seq,
+				fieldname: "name",
+				operator: "like",
+				value1: "",
+				value2: "",
+			});
+			render_filter_builder();
+		});
+
+		fb_wrapper.find(".sipick-clear-filters-btn").on("click", () => {
+			dynamic_rows.length = 0;
+			dialog.set_value("invoice_name", "");
+			dialog.set_value("customer", "");
+			render_filter_builder();
+			load_invoices();
+		});
+
+		fb_wrapper.find(".sipick-filter-row").each(function () {
+			const $row = $(this);
+			const id = cint($row.attr("data-row-id"));
+			const state = dynamic_rows.find((r) => r.id === id);
+			if (!state) return;
+
+			$row.find(".sipick-filter-field").on("change", function () {
+				state.fieldname = $(this).val();
+				state.value1 = "";
+				state.value2 = "";
+				render_filter_builder();
+				schedule_load();
+			});
+
+			$row.find(".sipick-filter-op").on("change", function () {
+				state.operator = $(this).val();
+				if (state.operator !== "between") {
+					state.value2 = "";
+				}
+				render_filter_builder();
+				schedule_load();
+			});
+
+			$row.find(".sipick-filter-val1").on("input change", function () {
+				state.value1 = $(this).val();
+				schedule_load();
+			});
+
+			$row.find(".sipick-filter-val2").on("input change", function () {
+				state.value2 = $(this).val();
+				schedule_load();
+			});
+
+			$row.find(".sipick-filter-remove").on("click", () => {
+				const idx = dynamic_rows.findIndex((r) => r.id === id);
+				if (idx !== -1) {
+					dynamic_rows.splice(idx, 1);
+				}
+				render_filter_builder();
+				load_invoices();
+			});
+		});
+	};
+
 	const update_selection_meta = () => {
 		const wrapper = dialog.fields_dict.invoice_list_html.$wrapper;
 		const $checks = wrapper.find("input.sipick-inv-check");
@@ -322,9 +535,9 @@ function sipick_open_invoice_selector(frm) {
 			args: {
 				company: frm.doc.company,
 				customer: values.customer || null,
-				from_date: values.from_date || null,
-				to_date: values.to_date || null,
+				invoice_name: values.invoice_name || null,
 				exclude_invoices: existing,
+				dynamic_filters: get_active_dynamic_filters(),
 			},
 			callback(r) {
 				if (seq !== request_seq) {
@@ -415,7 +628,9 @@ function sipick_open_invoice_selector(frm) {
 		});
 	};
 
+	dialog.fields_dict.invoice_name.$input.on("input", () => schedule_load());
 	dialog.show();
+	render_filter_builder();
 	load_invoices();
 }
 

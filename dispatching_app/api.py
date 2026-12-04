@@ -1,5 +1,6 @@
 import frappe
 from frappe import _
+from frappe.utils import flt, getdate
 
 
 def validate_saved_sales_invoices(invoice_names, company=None):
@@ -135,43 +136,181 @@ def saved_sales_invoice_query(doctype, txt, searchfield, start, page_len, filter
 	)
 
 
+ALLOWED_DYNAMIC_FIELDS = {
+	"name": "string",
+	"customer": "string",
+	"customer_name": "string",
+	"posting_date": "date",
+	"grand_total": "float",
+	"territory": "string",
+	"sales_person": "sales_person",
+}
+
+ALLOWED_OPERATORS = {
+	"equals": "=",
+	"=": "=",
+	"not equals": "!=",
+	"!=": "!=",
+	"like": "like",
+	"in": "in",
+	"between": "between",
+	">": ">",
+	"<": "<",
+	">=": ">=",
+	"<=": "<=",
+}
+
+
+def _normalize_dynamic_operator(operator):
+	key = (operator or "").strip().lower()
+	if key not in ALLOWED_OPERATORS:
+		frappe.throw(
+			_("Filter operator {0} is not allowed.").format(frappe.bold(operator or "")),
+			frappe.ValidationError,
+		)
+	return ALLOWED_OPERATORS[key]
+
+
+def _coerce_filter_value(fieldtype, op, value):
+	if op == "in":
+		if isinstance(value, str):
+			items = [v.strip() for v in value.split(",") if v.strip()]
+		elif isinstance(value, (list, tuple, set)):
+			items = [str(v).strip() for v in value if str(v).strip()]
+		else:
+			items = [str(value).strip()] if value is not None else []
+		if fieldtype == "float":
+			return [flt(v) for v in items]
+		return items
+
+	if op == "between":
+		if isinstance(value, str):
+			parts = [v.strip() for v in value.split(",")]
+		elif isinstance(value, (list, tuple)):
+			parts = list(value)
+		else:
+			return None
+		if len(parts) < 2 or parts[0] in (None, "") or parts[1] in (None, ""):
+			return None
+		if fieldtype == "float":
+			return [flt(parts[0]), flt(parts[1])]
+		return [str(parts[0]).strip(), str(parts[1]).strip()]
+
+	if value is None:
+		return None
+	text = str(value).strip()
+	if not text:
+		return None
+
+	if op == "like":
+		return text if "%" in text else f"%{text}%"
+	if fieldtype == "float":
+		return flt(text)
+	return text
+
+
+def _apply_sales_person_filter(op, value):
+	"""Resolve matching Sales Invoice names via Sales Team child table."""
+	if op == "!=":
+		excluded = frappe.get_all(
+			"Sales Team",
+			filters={"parenttype": "Sales Invoice", "sales_person": value},
+			pluck="parent",
+		)
+		return ("not in", excluded) if excluded else None
+
+	matching = frappe.get_all(
+		"Sales Team",
+		filters={"parenttype": "Sales Invoice", "sales_person": [op, value]},
+		pluck="parent",
+	)
+	return ("in", list(dict.fromkeys(matching)))
+
+
 @frappe.whitelist()
 def get_saved_sales_invoices(
 	company,
 	customer=None,
+	invoice_name=None,
 	from_date=None,
 	to_date=None,
 	exclude_invoices=None,
+	dynamic_filters=None,
 ):
-	"""Fetch saved/draft Sales Invoices (docstatus = 0) matching the given filters."""
+	"""Fetch saved/draft Sales Invoices (docstatus = 0) matching quick and dynamic filters."""
 	if not company:
 		frappe.throw(_("Company is required to fetch saved Sales Invoices."), frappe.ValidationError)
 
 	frappe.has_permission("Sales Invoice", "read", throw=True)
 
-	filters = {
-		"docstatus": 0,
-		"company": company,
-	}
+	if from_date and to_date and getdate(from_date) > getdate(to_date):
+		return []
+
+	# Strictly enforce draft-only (docstatus = 0) and company
+	list_filters = [
+		["Sales Invoice", "docstatus", "=", 0],
+		["Sales Invoice", "company", "=", company],
+	]
+
 	if customer:
-		filters["customer"] = customer
+		list_filters.append(["Sales Invoice", "customer", "=", customer])
+
+	if invoice_name and str(invoice_name).strip():
+		inv_txt = str(invoice_name).strip()
+		list_filters.append(
+			["Sales Invoice", "name", "like", inv_txt if "%" in inv_txt else f"%{inv_txt}%"]
+		)
 
 	if from_date and to_date:
-		filters["posting_date"] = ["between", [from_date, to_date]]
+		list_filters.append(["Sales Invoice", "posting_date", "between", [from_date, to_date]])
 	elif from_date:
-		filters["posting_date"] = [">=", from_date]
+		list_filters.append(["Sales Invoice", "posting_date", ">=", from_date])
 	elif to_date:
-		filters["posting_date"] = ["<=", to_date]
+		list_filters.append(["Sales Invoice", "posting_date", "<=", to_date])
 
 	excluded = _parse_list_filter(exclude_invoices)
 	if excluded:
 		excluded_clean = [x for x in excluded if x]
 		if excluded_clean:
-			filters["name"] = ["not in", excluded_clean]
+			list_filters.append(["Sales Invoice", "name", "not in", excluded_clean])
+
+	if dynamic_filters:
+		parsed_dynamic = (
+			frappe.parse_json(dynamic_filters)
+			if isinstance(dynamic_filters, str)
+			else dynamic_filters
+		)
+		if isinstance(parsed_dynamic, list):
+			for row in parsed_dynamic:
+				if not isinstance(row, dict):
+					continue
+				fieldname = (row.get("fieldname") or "").strip()
+				if not fieldname:
+					continue
+				if fieldname not in ALLOWED_DYNAMIC_FIELDS:
+					frappe.throw(
+						_("Field {0} cannot be filtered here.").format(frappe.bold(fieldname)),
+						frappe.ValidationError,
+					)
+				op = _normalize_dynamic_operator(row.get("operator"))
+				fieldtype = ALLOWED_DYNAMIC_FIELDS[fieldname]
+				val = _coerce_filter_value(fieldtype, op, row.get("value"))
+				if val is None or val == []:
+					continue
+
+				if fieldname == "sales_person":
+					sp_filter = _apply_sales_person_filter(op, val)
+					if sp_filter:
+						sp_op, sp_names = sp_filter
+						if sp_op == "in" and not sp_names:
+							return []
+						list_filters.append(["Sales Invoice", "name", sp_op, sp_names])
+				else:
+					list_filters.append(["Sales Invoice", fieldname, op, val])
 
 	return frappe.get_list(
 		"Sales Invoice",
-		filters=filters,
+		filters=list_filters,
 		fields=[
 			"name",
 			"customer",

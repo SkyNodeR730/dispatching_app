@@ -189,3 +189,46 @@
 	background: var(--fg-color, #f9fafb);
 	font-size: 13px;
 }
+
+.sipick-filter-builder {
+	background: var(--subtle-fg, #f8f9fa);
+	border: 1px solid var(--border-color, #e2e6ea);
+	border-radius: 6px;
+	padding: 10px 12px;
+}
+
+.sipick-filter-rows {
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+	margin-bottom: 10px;
+}
+
+.sipick-filter-row {
+	display: grid;
+	grid-template-columns: 1.1fr 0.9fr 1.6fr auto;
+	gap: 8px;
+	align-items: center;
+}
+
+.sipick-filter-between {
+	display: grid;
+	grid-template-columns: 1fr 1fr;
+	gap: 6px;
+}
+
+.sipick-filter-actions {
+	display: flex;
+	justify-content: space-between;
+	align-items: center;
+	gap: 8px;
+}
+
+.sipick-filter-remove {
+	width: 28px;
+	height: 28px;
+	padding: 0;
+	line-height: 1;
+	font-size: 16px;
+	color: var(--text-muted, #6c7680);
+}

@@ -6,8 +6,8 @@ def get_data():
 		{
 			"module_name": "Sales Invoice Picklist",
 			"color": "blue",
-			"icon": "octicon octicon-package",
+			"icon": "stock",
 			"type": "module",
-			"label": _("Sales Invoice Picklist"),
+			"label": _("Sales Invoice Pick List"),
 		}
 	]

@@ -8,3 +8,9 @@ app_license = "mit"
 required_apps = ["frappe", "erpnext"]
 
 app_include_css = "/assets/dispatching_app/css/dispatching_app.css"
+
+doctype_js = {
+	"Sales Invoice": "public/js/sales_invoice.js",
+}
+
+after_migrate = ["dispatching_app.setup.after_migrate"]

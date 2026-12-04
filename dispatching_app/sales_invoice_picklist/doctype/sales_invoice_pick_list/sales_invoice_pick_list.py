@@ -3,7 +3,7 @@ from collections import OrderedDict
 import frappe
 from frappe import _
 from frappe.model.document import Document
-from frappe.utils import cint, escape_html, flt, fmt_money, getdate
+from frappe.utils import cint, escape_html, flt, fmt_money, getdate, today
 
 from dispatching_app.api import (
 	get_saved_sales_invoices,
@@ -109,6 +109,8 @@ class SalesInvoicePickList(Document):
 					),
 					frappe.ValidationError,
 				)
+			if row.picked_qty is None or row.picked_qty == "":
+				row.picked_qty = flt(row.qty)
 			if flt(row.picked_qty) < 0:
 				frappe.throw(
 					_("Row #{0}: Picked Qty for item {1} cannot be negative.").format(
@@ -119,10 +121,7 @@ class SalesInvoicePickList(Document):
 			cf = flt(row.conversion_factor) or 1.0
 			row.conversion_factor = cf
 			row.stock_qty = flt(row.qty) * cf
-			if flt(row.picked_qty) >= flt(row.qty):
-				row.picked = 1
-			elif flt(row.picked_qty) == 0:
-				row.picked = 0
+			row.picked = 1 if (flt(row.qty) > 0 and flt(row.picked_qty) >= flt(row.qty)) else 0
 
 	def _resolve_fallback_warehouse(self, default_warehouse=None):
 		if default_warehouse:
@@ -155,8 +154,8 @@ class SalesInvoicePickList(Document):
 			else:
 				key = row.sales_invoice_item or (row.sales_invoice or "", row.item_code, row.warehouse or "", row.uom or "")
 			existing_state[key] = {
+				"qty": flt(row.qty),
 				"picked_qty": flt(row.picked_qty),
-				"picked": cint(row.picked),
 				"batch_no": row.batch_no,
 				"serial_no": row.serial_no,
 				"serial_and_batch_bundle": row.serial_and_batch_bundle,
@@ -266,17 +265,26 @@ class SalesInvoicePickList(Document):
 				if group_same
 				else entry["sales_invoice_item"]
 			)
+			# Default Picked Qty to Qty ("same qty is OK")
+			entry["picked_qty"] = flt(entry["qty"])
 			prev = existing_state.get(state_key)
 			if prev:
-				preserved_picked = min(flt(prev["picked_qty"]), flt(entry["qty"]))
-				entry["picked_qty"] = preserved_picked
-				entry["picked"] = 1 if (preserved_picked >= flt(entry["qty"]) and flt(entry["qty"]) > 0) else 0
+				if flt(prev["picked_qty"]) != flt(prev["qty"]):
+					entry["picked_qty"] = (
+						flt(prev["picked_qty"])
+						if flt(entry["qty"]) == flt(prev["qty"])
+						else min(flt(prev["picked_qty"]), flt(entry["qty"]))
+					)
 				if prev.get("batch_no") and not entry.get("batch_no"):
 					entry["batch_no"] = prev["batch_no"]
 				if prev.get("serial_no") and not entry.get("serial_no"):
 					entry["serial_no"] = prev["serial_no"]
 				if prev.get("serial_and_batch_bundle") and not entry.get("serial_and_batch_bundle"):
 					entry["serial_and_batch_bundle"] = prev["serial_and_batch_bundle"]
+
+			entry["picked"] = (
+				1 if (flt(entry["picked_qty"]) >= flt(entry["qty"]) and flt(entry["qty"]) > 0) else 0
+			)
 
 			row = self.append("items", entry)
 			serialized_items.append(row.as_dict())
@@ -319,7 +327,9 @@ class SalesInvoicePickList(Document):
 
 		target_row = min(matching_rows, key=_score)
 		target_row.picked_qty = flt(target_row.picked_qty) + 1.0
-		target_row.picked = 1
+		target_row.picked = (
+			1 if (flt(target_row.qty) > 0 and flt(target_row.picked_qty) >= flt(target_row.qty)) else 0
+		)
 
 		if resolved.get("batch_no") and not target_row.batch_no:
 			target_row.batch_no = resolved["batch_no"]
@@ -504,9 +514,11 @@ def create_qty_editor(pick_list):
 def get_draft_sales_invoices(
 	company,
 	customer=None,
+	invoice_name=None,
 	from_date=None,
 	to_date=None,
 	exclude_invoices=None,
+	dynamic_filters=None,
 ):
 	"""Return saved/draft Sales Invoices (docstatus = 0) for the selector modal."""
 	if from_date and to_date and getdate(from_date) > getdate(to_date):
@@ -515,10 +527,98 @@ def get_draft_sales_invoices(
 	return get_saved_sales_invoices(
 		company=company,
 		customer=customer,
+		invoice_name=invoice_name,
 		from_date=from_date,
 		to_date=to_date,
 		exclude_invoices=exclude_invoices,
+		dynamic_filters=dynamic_filters,
 	)
+
+
+@frappe.whitelist()
+def get_draft_pick_lists(company):
+	"""Return draft (docstatus = 0) Sales Invoice Pick Lists for the given company."""
+	if not company:
+		return []
+	return frappe.get_list(
+		"Sales Invoice Pick List",
+		filters={"company": company, "docstatus": 0},
+		fields=["name", "posting_date", "purpose", "status"],
+		order_by="modified desc",
+		limit_page_length=50,
+	)
+
+
+@frappe.whitelist()
+def make_sales_invoice_pick_list(sales_invoice):
+	"""Create an unsaved Sales Invoice Pick List pre-populated from a saved (docstatus = 0) Sales Invoice."""
+	if not sales_invoice:
+		frappe.throw(_("Sales Invoice is required."), frappe.ValidationError)
+
+	frappe.has_permission("Sales Invoice Pick List", "create", throw=True)
+	verified = validate_saved_sales_invoices([sales_invoice])
+	inv = verified[sales_invoice]
+
+	pick = frappe.new_doc("Sales Invoice Pick List")
+	pick.company = inv.company
+	pick.posting_date = today()
+	pick.purpose = "Delivery"
+	pick.customer_filter = inv.customer
+	pick.append(
+		"source_invoices",
+		{
+			"sales_invoice": inv.name,
+			"customer": inv.customer,
+			"customer_name": inv.customer_name,
+			"posting_date": inv.posting_date,
+			"grand_total": inv.grand_total,
+			"status": inv.status or "Draft",
+		},
+	)
+	pick.build_items_summary()
+	return pick.as_dict()
+
+
+@frappe.whitelist()
+def append_invoice_to_pick_list(sales_invoice, pick_list):
+	"""Verify a saved (docstatus = 0) Sales Invoice and append it to an existing draft Pick List."""
+	if not sales_invoice or not pick_list:
+		frappe.throw(
+			_("Sales Invoice and Sales Invoice Pick List are required."),
+			frappe.ValidationError,
+		)
+
+	pick_doc = frappe.get_doc("Sales Invoice Pick List", pick_list)
+	pick_doc.check_permission("write")
+	if pick_doc.docstatus != 0:
+		frappe.throw(
+			_("Pick List {0} is not in Draft status and cannot be modified.").format(
+				frappe.bold(pick_list)
+			),
+			frappe.ValidationError,
+		)
+
+	verified = validate_saved_sales_invoices([sales_invoice], company=pick_doc.company)
+	inv = verified[sales_invoice]
+
+	existing = {row.sales_invoice for row in (pick_doc.source_invoices or []) if row.sales_invoice}
+	if inv.name in existing:
+		return {"pick_list": pick_doc.name, "already_present": True}
+
+	pick_doc.append(
+		"source_invoices",
+		{
+			"sales_invoice": inv.name,
+			"customer": inv.customer,
+			"customer_name": inv.customer_name,
+			"posting_date": inv.posting_date,
+			"grand_total": inv.grand_total,
+			"status": inv.status or "Draft",
+		},
+	)
+	pick_doc.build_items_summary()
+	pick_doc.save()
+	return {"pick_list": pick_doc.name, "already_present": False}
 
 
 @frappe.whitelist()

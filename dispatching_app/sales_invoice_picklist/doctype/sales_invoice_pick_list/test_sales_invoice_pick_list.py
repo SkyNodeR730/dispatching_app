@@ -3,7 +3,9 @@ from frappe.tests.utils import FrappeTestCase
 
 from dispatching_app.sales_invoice_picklist.doctype.sales_invoice_pick_list.sales_invoice_pick_list import (
 	add_selected_invoices_to_pick_list,
+	append_invoice_to_pick_list,
 	get_draft_sales_invoices,
+	make_sales_invoice_pick_list,
 )
 
 
@@ -50,6 +52,7 @@ class TestSalesInvoicePickList(FrappeTestCase):
 		result = pick.build_items_summary()
 		self.assertEqual(len(pick.items), 1)
 		self.assertEqual(pick.items[0].qty, 7)
+		self.assertEqual(pick.items[0].picked_qty, 7)
 		self.assertIn("_Test Item", result["item_summary_html"])
 		pick.insert()
 		self.assertEqual(pick.status, "Draft")
@@ -78,14 +81,29 @@ class TestSalesInvoicePickList(FrappeTestCase):
 			}
 		)
 		pick.build_items_summary()
+		self.assertEqual(pick.items[0].picked_qty, 2)
 		pick.insert()
 
+		# Reducing picked_qty below qty and scanning increments picked_qty
+		pick.items[0].picked_qty = 0
 		pick.scan_barcode_item("_Test Item")
 		self.assertEqual(pick.items[0].picked_qty, 1)
-		self.assertEqual(pick.items[0].picked, 1)
 		pick.save()
 		pick.submit()
 		self.assertEqual(pick.status, "Open")
+
+		# Default picked_qty == qty submits directly as Completed
+		pick_ok = frappe.get_doc(
+			{
+				"doctype": "Sales Invoice Pick List",
+				"company": "_Test Company",
+				"source_invoices": [{"sales_invoice": si.name}],
+			}
+		)
+		pick_ok.build_items_summary()
+		pick_ok.insert()
+		pick_ok.submit()
+		self.assertEqual(pick_ok.status, "Completed")
 
 	def test_dialog_draft_invoice_helpers(self):
 		si_draft = self._make_draft_sales_invoice(qty=2)
@@ -110,3 +128,43 @@ class TestSalesInvoicePickList(FrappeTestCase):
 				company="_Test Company",
 				selected_invoices=[si_submitted.name],
 			)
+
+	def test_dynamic_filters_and_sales_invoice_create_button_apis(self):
+		si_small = self._make_draft_sales_invoice(qty=1)
+		si_large = self._make_draft_sales_invoice(qty=10)
+		si_sub = self._make_draft_sales_invoice(qty=10)
+		si_sub.submit()
+
+		filtered = get_draft_sales_invoices(
+			company="_Test Company",
+			dynamic_filters=[
+				{"fieldname": "grand_total", "operator": ">=", "value": "500"},
+				{"fieldname": "name", "operator": "like", "value": si_large.name[:6]},
+			],
+		)
+		names = [r["name"] for r in filtered]
+		self.assertIn(si_large.name, names)
+		self.assertNotIn(si_small.name, names)
+		self.assertNotIn(si_sub.name, names)
+
+		with self.assertRaises(frappe.ValidationError):
+			get_draft_sales_invoices(
+				company="_Test Company",
+				dynamic_filters=[{"fieldname": "docstatus", "operator": "=", "value": "1"}],
+			)
+
+		pick_dict = make_sales_invoice_pick_list(si_small.name)
+		self.assertEqual(pick_dict["source_invoices"][0]["sales_invoice"], si_small.name)
+		pick_doc = frappe.get_doc(pick_dict)
+		pick_doc.insert()
+
+		res = append_invoice_to_pick_list(si_large.name, pick_doc.name)
+		self.assertFalse(res["already_present"])
+		pick_doc.reload()
+		self.assertEqual(len(pick_doc.source_invoices), 2)
+
+		with self.assertRaises(frappe.ValidationError):
+			make_sales_invoice_pick_list(si_sub.name)
+
+		with self.assertRaises(frappe.ValidationError):
+			append_invoice_to_pick_list(si_sub.name, pick_doc.name)
