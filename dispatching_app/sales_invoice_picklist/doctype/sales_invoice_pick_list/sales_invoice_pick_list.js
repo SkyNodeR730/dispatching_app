@@ -49,13 +49,25 @@ frappe.ui.form.on("Sales Invoice Pick List", {
 				() => sipick_build_items_summary(frm),
 				__("Actions")
 			);
-		}
 
-		if (frm.doc.docstatus !== 2) {
 			frm.add_custom_button(
 				__("Edit Saved Invoice Qtys"),
 				() => sipick_open_qty_editor(frm),
 				__("Actions")
+			);
+		}
+
+		if (!frm.is_new() && frm.doc.docstatus !== 2) {
+			frm.add_custom_button(
+				__("Print Summary & Invoices"),
+				() => sipick_open_combined_print(frm),
+				__("Print / PDF")
+			);
+
+			frm.add_custom_button(
+				__("Download Dispatch PDF"),
+				() => sipick_download_combined_pdf(frm),
+				__("Print / PDF")
 			);
 		}
 	},
@@ -812,6 +824,72 @@ function sipick_format_qty(val) {
 	return String(flt(num, 3));
 }
 
+function sipick_format_generated_on() {
+	if (typeof moment === "function") {
+		return moment().format("DD-MM-YYYY HH:mm:ss");
+	}
+	const d = new Date();
+	const pad = (n) => String(n).padStart(2, "0");
+	return `${pad(d.getDate())}-${pad(d.getMonth() + 1)}-${d.getFullYear()} ${pad(
+		d.getHours()
+	)}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+function sipick_open_combined_print(frm) {
+	if (!frm.doc.items || !frm.doc.items.length) {
+		frappe.msgprint(__("Please build items before printing Summary & Invoices."));
+		return;
+	}
+	const run = () => {
+		frappe.call({
+			method: "dispatching_app.sales_invoice_picklist.doctype.sales_invoice_pick_list.sales_invoice_pick_list.get_combined_picklist_html",
+			args: { pick_list: frm.doc.name },
+			freeze: true,
+			freeze_message: __("Preparing Item Summary & Sales Invoices print view..."),
+			callback(r) {
+				if (!r.message) return;
+				const win = window.open("", "_blank");
+				if (!win) {
+					frappe.msgprint(__("Please allow popups to preview the combined print view."));
+					return;
+				}
+				win.document.open();
+				win.document.write(r.message);
+				win.document.close();
+				win.focus();
+				setTimeout(() => {
+					win.print();
+				}, 350);
+			},
+		});
+	};
+
+	if (frm.doc.docstatus === 0 && frm.is_dirty()) {
+		frm.save().then(() => run());
+	} else {
+		run();
+	}
+}
+
+function sipick_download_combined_pdf(frm) {
+	if (!frm.doc.items || !frm.doc.items.length) {
+		frappe.msgprint(__("Please build items before downloading Dispatch PDF."));
+		return;
+	}
+	const run = () => {
+		const url =
+			"/api/method/dispatching_app.sales_invoice_picklist.doctype.sales_invoice_pick_list.sales_invoice_pick_list.get_combined_picklist_pdf" +
+			`?pick_list=${encodeURIComponent(frm.doc.name)}`;
+		window.open(url, "_blank");
+	};
+
+	if (frm.doc.docstatus === 0 && frm.is_dirty()) {
+		frm.save().then(() => run());
+	} else {
+		run();
+	}
+}
+
 function sipick_render_summary(frm) {
 	const wrapper = frm.fields_dict.item_summary_html && frm.fields_dict.item_summary_html.$wrapper;
 	if (!wrapper) {
@@ -881,9 +959,10 @@ function sipick_render_summary(frm) {
 	const total_qty = summary_rows.reduce((acc, r) => acc + flt(r.qty), 0);
 	const total_picked = summary_rows.reduce((acc, r) => acc + flt(r.picked_qty), 0);
 	const pct = total_qty > 0 ? Math.min(100, (total_picked / total_qty) * 100) : 0;
+	const generated_on = sipick_format_generated_on();
 
 	const rows_html = summary_rows
-		.map((bucket) => {
+		.map((bucket, idx) => {
 			const stock_qty = flt(bucket.stock_qty);
 			const qty = flt(bucket.qty);
 			const picked = flt(bucket.picked_qty);
@@ -901,6 +980,7 @@ function sipick_render_summary(frm) {
 			const picked_cls = is_diff ? "text-right sipick-qty-diff" : "text-right";
 			return `
 				<tr${row_cls}>
+					<td class="text-muted">${idx + 1}</td>
 					<td><strong>${frappe.utils.escape_html(bucket.item_code)}</strong></td>
 					<td>${frappe.utils.escape_html(bucket.item_name)}</td>
 					<td class="${stock_cls}">${sipick_format_qty(stock_qty)}</td>
@@ -913,12 +993,16 @@ function sipick_render_summary(frm) {
 
 	const body =
 		rows_html ||
-		`<tr><td colspan="5" class="text-center text-muted">${__(
+		`<tr><td colspan="6" class="text-center text-muted">${__(
 			"No items built yet."
 		)}</td></tr>`;
 
 	wrapper.html(`
 		<div class="sipick-summary-wrapper">
+			<div class="sipick-summary-meta">
+				<span><strong>${__("Item Summary")}</strong></span>
+				<span class="text-muted">${__("Generated On")}: <strong>${frappe.utils.escape_html(generated_on)}</strong></span>
+			</div>
 			<div class="sipick-kpi-grid">
 				<div class="sipick-kpi-card">
 					<div class="sipick-kpi-label">${__("Saved Invoices")}</div>
@@ -954,6 +1038,7 @@ function sipick_render_summary(frm) {
 				<table class="sipick-summary-table">
 					<thead>
 						<tr>
+							<th style="width: 48px;">${__("Sr#")}</th>
 							<th>${__("Item Code")}</th>
 							<th>${__("Item Name")}</th>
 							<th class="text-right">${__("Stock Qty")}</th>
@@ -964,6 +1049,7 @@ function sipick_render_summary(frm) {
 					<tbody>${body}</tbody>
 					<tfoot>
 						<tr>
+							<td></td>
 							<td><strong>${__("Total")}</strong></td>
 							<td class="text-muted">${__("{0} item(s)", [unique_items])}</td>
 							<td class="text-right"><strong>${sipick_format_qty(total_stock_qty)}</strong></td>

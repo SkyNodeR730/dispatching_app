@@ -4,6 +4,7 @@ from frappe.tests.utils import FrappeTestCase
 from dispatching_app.sales_invoice_picklist.doctype.sales_invoice_pick_list.sales_invoice_pick_list import (
 	add_selected_invoices_to_pick_list,
 	append_invoice_to_pick_list,
+	get_combined_picklist_html,
 	get_draft_sales_invoices,
 	make_sales_invoice_pick_list,
 )
@@ -92,12 +93,13 @@ class TestSalesInvoicePickList(FrappeTestCase):
 		pick.submit()
 		self.assertEqual(pick.status, "Open")
 
-		# Default picked_qty == qty submits directly as Completed
+		# Default picked_qty == qty submits directly as Completed (using a fresh draft invoice)
+		si_ok = self._make_draft_sales_invoice(qty=2)
 		pick_ok = frappe.get_doc(
 			{
 				"doctype": "Sales Invoice Pick List",
 				"company": "_Test Company",
-				"source_invoices": [{"sales_invoice": si.name}],
+				"source_invoices": [{"sales_invoice": si_ok.name}],
 			}
 		)
 		pick_ok.build_items_summary()
@@ -266,5 +268,45 @@ class TestSalesInvoicePickList(FrappeTestCase):
 		self.assertEqual(summary["draft_invoices"], sorted([si1.name, si2.name]))
 
 		html = pick.get_item_summary_html()
-		for expected_header in ("Item Code", "Item Name", "Stock Qty", "Qty", "Picked Qty", "Total", "sipick-summary-row-"):
+		for expected_header in (
+			"Sr#",
+			"Generated On",
+			"Item Code",
+			"Item Name",
+			"Stock Qty",
+			"Qty",
+			"Picked Qty",
+			"Total",
+			"sipick-summary-row-",
+		):
 			self.assertIn(expected_header, html)
+
+	def test_on_submit_syncs_picked_qty_auto_submits_and_combined_print(self):
+		si = self._make_draft_sales_invoice(qty=5)
+		pick = frappe.get_doc(
+			{
+				"doctype": "Sales Invoice Pick List",
+				"company": "_Test Company",
+				"group_same_items": 0,
+				"source_invoices": [{"sales_invoice": si.name}],
+			}
+		)
+		pick.build_items_summary()
+		pick.items[0].picked_qty = 3
+		pick.insert()
+		pick.submit()
+
+		si.reload()
+		self.assertEqual(si.docstatus, 1)
+		self.assertEqual(si.items[0].qty, 3)
+		self.assertEqual(si.grand_total, 300)
+
+		combined_html = get_combined_picklist_html(pick.name)
+		self.assertIn("Sr#", combined_html)
+		self.assertIn("Generated On", combined_html)
+		self.assertIn("sipick-page-break", combined_html)
+		self.assertIn(si.name, combined_html)
+
+		# Cancelling pick list stays safe even after invoice is submitted
+		pick.cancel()
+		self.assertEqual(pick.status, "Cancelled")

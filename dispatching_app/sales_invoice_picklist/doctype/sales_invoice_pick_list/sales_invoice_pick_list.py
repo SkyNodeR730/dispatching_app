@@ -1,9 +1,19 @@
-from collections import OrderedDict
+from collections import OrderedDict, defaultdict
+import re
 
 import frappe
 from frappe import _
 from frappe.model.document import Document
-from frappe.utils import cint, escape_html, flt, fmt_money, getdate, today
+from frappe.utils import (
+	cint,
+	escape_html,
+	flt,
+	fmt_money,
+	format_datetime,
+	getdate,
+	now_datetime,
+	today,
+)
 
 from dispatching_app.api import (
 	get_bin_stock_qty_map,
@@ -46,10 +56,140 @@ class SalesInvoicePickList(Document):
 				)
 
 	def on_submit(self):
+		self._sync_and_submit_related_sales_invoices()
 		self.set_status(update=True)
+		self.set_onload("item_summary_html", self.get_item_summary_html())
 
 	def on_cancel(self):
+		# Keep cancellation safe when related Sales Invoices were already submitted
 		self.set_status(update=True)
+
+	def _collect_related_invoice_names(self):
+		names = []
+		seen = set()
+		for row in self.source_invoices or []:
+			if row.sales_invoice and row.sales_invoice not in seen:
+				seen.add(row.sales_invoice)
+				names.append(row.sales_invoice)
+		for row in self.items or []:
+			if row.sales_invoice and row.sales_invoice not in seen:
+				seen.add(row.sales_invoice)
+				names.append(row.sales_invoice)
+		return names
+
+	def _sync_and_submit_related_sales_invoices(self):
+		"""Verify every related Sales Invoice is still Draft (docstatus = 0),
+		sync adjusted picked_qty onto its items, and submit each invoice in a savepoint.
+		"""
+		invoice_names = self._collect_related_invoice_names()
+		if not invoice_names:
+			return []
+
+		# Strictly enforce docstatus == 0 right before submission
+		validate_saved_sales_invoices(invoice_names, company=self.company)
+
+		# Map unambiguous per-invoice item adjustments from Pick List items
+		edits_by_invoice = defaultdict(list)
+		for row in self.items or []:
+			refs = [
+				r.strip()
+				for r in (row.source_invoice_refs or row.sales_invoice or "").split(",")
+				if r.strip()
+			]
+			if len(refs) > 1 and not row.sales_invoice_item:
+				# Multi-invoice grouped row without a single invoice item reference
+				continue
+			inv_name = row.sales_invoice or (refs[0] if refs else None)
+			if not inv_name:
+				continue
+			edits_by_invoice[inv_name].append(row)
+
+		submitted = []
+		savepoint = "submit_pick_list_sales_invoices"
+		frappe.db.savepoint(savepoint)
+		try:
+			source_rows_by_inv = {
+				r.sales_invoice: r for r in (self.source_invoices or []) if r.sales_invoice
+			}
+			for inv_name in invoice_names:
+				inv = frappe.get_doc("Sales Invoice", inv_name)
+				if inv.docstatus != 0:
+					frappe.throw(
+						_("Sales Invoice {0} is no longer in Draft status (docstatus = {1}).").format(
+							frappe.bold(inv_name), inv.docstatus
+						),
+						frappe.ValidationError,
+					)
+				inv.check_permission("submit")
+
+				inv_items_by_name = {d.name: d for d in (inv.items or [])}
+				items_to_remove = set()
+				modified = False
+
+				for pick_row in edits_by_invoice.get(inv_name, []):
+					picked_qty = flt(pick_row.picked_qty)
+					if picked_qty == flt(pick_row.qty):
+						continue
+
+					target_item = None
+					if pick_row.sales_invoice_item:
+						target_item = inv_items_by_name.get(pick_row.sales_invoice_item)
+					elif pick_row.item_code:
+						candidates = [
+							d
+							for d in (inv.items or [])
+							if d.item_code == pick_row.item_code
+							and (not pick_row.uom or d.uom == pick_row.uom)
+						]
+						if len(candidates) == 1:
+							target_item = candidates[0]
+
+					if not target_item:
+						continue
+
+					if picked_qty == 0:
+						items_to_remove.add(target_item.name)
+						modified = True
+					elif picked_qty != flt(target_item.qty):
+						cf = flt(target_item.conversion_factor) or 1.0
+						target_item.qty = picked_qty
+						target_item.stock_qty = picked_qty * cf
+						modified = True
+
+				if items_to_remove:
+					remaining = [d for d in inv.items if d.name not in items_to_remove]
+					if not remaining:
+						frappe.throw(
+							_("Cannot remove all items from Sales Invoice {0} during Pick List submit.").format(
+								frappe.bold(inv_name)
+							),
+							frappe.ValidationError,
+						)
+					inv.set("items", remaining)
+					for idx, d in enumerate(inv.items, start=1):
+						d.idx = idx
+
+				if modified:
+					inv.run_method("calculate_taxes_and_totals")
+					inv.save()
+
+				inv.submit()
+				submitted.append(inv.name)
+
+				src_row = source_rows_by_inv.get(inv.name)
+				if src_row:
+					src_row.db_set("grand_total", inv.grand_total, update_modified=False)
+					src_row.db_set("status", inv.status, update_modified=False)
+		except Exception:
+			frappe.db.rollback(save_point=savepoint)
+			raise
+
+		if submitted:
+			self.add_comment(
+				"Info",
+				_("Auto-submitted Sales Invoice(s): {0}").format(", ".join(submitted)),
+			)
+		return submitted
 
 	def set_status(self, update=False, status=None):
 		if status:
@@ -427,37 +567,45 @@ class SalesInvoicePickList(Document):
 		}
 
 	def get_item_summary_rows(self):
-		"""Aggregate items by item_code strictly across saved (docstatus = 0) Sales Invoices."""
+		"""Aggregate items by item_code across loaded saved (docstatus = 0) Sales Invoices
+		(or submitted invoices when this Pick List itself is already submitted).
+		"""
 		source_rows = self.source_invoices or []
 		items = self.items or []
+		generated_on = format_datetime(now_datetime(), "dd-MM-yyyy HH:mm:ss")
 
-		inv_names = list(
-			{
-				r.sales_invoice
-				for r in items
-				if r.sales_invoice
-			}
-			| {
-				r.sales_invoice
-				for r in source_rows
-				if r.sales_invoice
-			}
-		)
+		ordered_inv_names = []
+		seen_inv = set()
+		for r in list(source_rows) + list(items):
+			if r.sales_invoice and r.sales_invoice not in seen_inv:
+				seen_inv.add(r.sales_invoice)
+				ordered_inv_names.append(r.sales_invoice)
+
+		allowed_docstatuses = [0, 1] if self.docstatus == 1 else [0]
+		valid_invoices = set()
 		draft_invoices = set()
-		if inv_names:
-			draft_rows = frappe.get_all(
+		if ordered_inv_names:
+			inv_rows = frappe.get_all(
 				"Sales Invoice",
-				filters={"name": ["in", inv_names], "docstatus": 0},
-				pluck="name",
+				filters={
+					"name": ["in", ordered_inv_names],
+					"docstatus": ["in", allowed_docstatuses],
+				},
+				fields=["name", "docstatus"],
 			)
-			draft_invoices = set(draft_rows)
+			for r in inv_rows:
+				valid_invoices.add(r.name)
+				if r.docstatus == 0:
+					draft_invoices.add(r.name)
+
+		related_invoices = [name for name in ordered_inv_names if name in valid_invoices]
 
 		summary_map = {}
 		item_codes = []
 		for item in items:
 			if not item.item_code:
 				continue
-			if item.sales_invoice and inv_names and item.sales_invoice not in draft_invoices:
+			if item.sales_invoice and ordered_inv_names and item.sales_invoice not in valid_invoices:
 				continue
 
 			code = item.item_code
@@ -504,9 +652,9 @@ class SalesInvoicePickList(Document):
 		total_stock_qty = sum(flt(r["stock_qty"]) for r in sorted_rows)
 		total_qty = sum(flt(r["qty"]) for r in sorted_rows)
 		total_picked_qty = sum(flt(r["picked_qty"]) for r in sorted_rows)
-		total_invoices = len(draft_invoices) if inv_names else 0
+		total_invoices = len(related_invoices) if ordered_inv_names else 0
 		total_invoice_value = sum(
-			flt(r.grand_total) for r in source_rows if not inv_names or r.sales_invoice in draft_invoices
+			flt(r.grand_total) for r in source_rows if not ordered_inv_names or r.sales_invoice in valid_invoices
 		)
 
 		return {
@@ -517,17 +665,20 @@ class SalesInvoicePickList(Document):
 			"total_invoices": total_invoices,
 			"total_invoice_value": total_invoice_value,
 			"draft_invoices": sorted(draft_invoices),
+			"related_invoices": related_invoices,
+			"generated_on": generated_on,
 		}
 
 	@frappe.whitelist()
 	def get_item_summary_html(self):
-		"""Render an HTML summary card and item-wise 5-column breakdown across saved Sales Invoices."""
+		"""Render an HTML summary card and item-wise 6-column breakdown (with Sr# and Generated On)."""
 		summary = self.get_item_summary_rows()
 		rows = summary["rows"]
 		total_invoices = summary["total_invoices"]
 		total_stock_qty = summary["total_stock_qty"]
 		total_qty = summary["total_qty"]
 		total_picked = summary["total_picked_qty"]
+		generated_on = summary["generated_on"]
 
 		if not rows and not (self.source_invoices or []):
 			return (
@@ -540,7 +691,7 @@ class SalesInvoicePickList(Document):
 		completion_pct = min(100.0, (total_picked / total_qty) * 100.0) if total_qty > 0 else 0.0
 
 		rows_html = []
-		for r in rows:
+		for idx, r in enumerate(rows, start=1):
 			stock_qty = flt(r["stock_qty"])
 			qty = flt(r["qty"])
 			picked = flt(r["picked_qty"])
@@ -559,6 +710,7 @@ class SalesInvoicePickList(Document):
 			rows_html.append(
 				f"""
 				<tr{row_cls}>
+					<td class="text-muted">{idx}</td>
 					<td><strong>{escape_html(r['item_code'])}</strong></td>
 					<td>{escape_html(r['item_name'])}</td>
 					<td class="{stock_cls}">{frappe.format_value(stock_qty, {'fieldtype': 'Float'})}</td>
@@ -571,12 +723,16 @@ class SalesInvoicePickList(Document):
 		table_body = (
 			"".join(rows_html)
 			if rows_html
-			else f'<tr><td colspan="5" class="text-center text-muted">{escape_html(_("No items built yet."))}</td></tr>'
+			else f'<tr><td colspan="6" class="text-center text-muted">{escape_html(_("No items built yet."))}</td></tr>'
 		)
 		progress_cls = "sipick-progress-bar is-complete" if completion_pct >= 100.0 else "sipick-progress-bar"
 
 		return f"""
 		<div class="sipick-summary-wrapper">
+			<div class="sipick-summary-meta">
+				<span><strong>{escape_html(_("Item Summary"))}</strong></span>
+				<span class="text-muted">{escape_html(_("Generated On"))}: <strong>{escape_html(generated_on)}</strong></span>
+			</div>
 			<div class="sipick-kpi-grid">
 				<div class="sipick-kpi-card">
 					<div class="sipick-kpi-label">{escape_html(_("Saved Invoices"))}</div>
@@ -612,6 +768,7 @@ class SalesInvoicePickList(Document):
 				<table class="sipick-summary-table">
 					<thead>
 						<tr>
+							<th style="width: 48px;">{escape_html(_("Sr#"))}</th>
 							<th>{escape_html(_("Item Code"))}</th>
 							<th>{escape_html(_("Item Name"))}</th>
 							<th class="text-right">{escape_html(_("Stock Qty"))}</th>
@@ -624,6 +781,7 @@ class SalesInvoicePickList(Document):
 					</tbody>
 					<tfoot>
 						<tr>
+							<td></td>
 							<td><strong>{escape_html(_("Total"))}</strong></td>
 							<td class="text-muted">{escape_html(_("{0} item(s)").format(unique_items))}</td>
 							<td class="text-right"><strong>{frappe.format_value(total_stock_qty, {'fieldtype': 'Float'})}</strong></td>
@@ -844,3 +1002,128 @@ def add_selected_invoices_to_pick_list(
 		"invoices": invoices_to_add,
 		"skipped_duplicates": skipped_duplicates,
 	}
+
+
+def _extract_print_head_and_body(full_html):
+	"""Extract CSS/style tags from <head> and inner <body> contents of a Frappe print HTML."""
+	head_match = re.search(r"<head[^>]*>(.*?)</head>", full_html, re.IGNORECASE | re.DOTALL)
+	head_assets = ""
+	if head_match:
+		assets = re.findall(
+			r"<(?:style|link)[^>]*>(?:.*?</style>)?",
+			head_match.group(1),
+			re.IGNORECASE | re.DOTALL,
+		)
+		head_assets = "\n".join(assets)
+
+	body_match = re.search(r"<body[^>]*>(.*?)</body>", full_html, re.IGNORECASE | re.DOTALL)
+	body = body_match.group(1) if body_match else full_html
+	return head_assets, body
+
+
+def build_combined_picklist_html(pick_list, invoice_print_format=None):
+	"""Build combined print HTML: Item Summary of the Pick List first,
+	followed by each related Sales Invoice starting on a new page.
+	"""
+	if not pick_list:
+		frappe.throw(_("Sales Invoice Pick List is required."), frappe.ValidationError)
+
+	pick_doc = frappe.get_doc("Sales Invoice Pick List", pick_list)
+	pick_doc.check_permission("print")
+
+	if pick_doc.docstatus == 2:
+		frappe.throw(
+			_("Cannot print a cancelled Sales Invoice Pick List."),
+			frappe.ValidationError,
+		)
+
+	summary = pick_doc.get_item_summary_rows()
+	related_invoices = summary["related_invoices"]
+	if not related_invoices:
+		frappe.throw(
+			_("No valid related Sales Invoices found on Pick List {0}.").format(
+				frappe.bold(pick_doc.name)
+			),
+			frappe.ValidationError,
+		)
+
+	pick_html = frappe.get_print(
+		"Sales Invoice Pick List",
+		pick_doc.name,
+		print_format="Sales Invoice Pick List Standard",
+		no_letterhead=0,
+	)
+	head_assets, pick_body = _extract_print_head_and_body(pick_html)
+
+	invoice_sections = []
+	for inv_name in related_invoices:
+		frappe.has_permission("Sales Invoice", "print", doc=inv_name, throw=True)
+		inv_docstatus = frappe.db.get_value("Sales Invoice", inv_name, "docstatus")
+		if inv_docstatus == 2:
+			frappe.throw(
+				_("Cancelled Sales Invoice {0} cannot be printed.").format(frappe.bold(inv_name)),
+				frappe.ValidationError,
+			)
+		if pick_doc.docstatus == 0 and inv_docstatus != 0:
+			frappe.throw(
+				_("Sales Invoice {0} is submitted. Draft Pick Lists can only include saved Draft Sales Invoices.").format(
+					frappe.bold(inv_name)
+				),
+				frappe.ValidationError,
+			)
+
+		inv_html = frappe.get_print(
+			"Sales Invoice",
+			inv_name,
+			print_format=invoice_print_format or None,
+			no_letterhead=0,
+		)
+		inv_head, inv_body = _extract_print_head_and_body(inv_html)
+		if not head_assets and inv_head:
+			head_assets = inv_head
+		invoice_sections.append(f'<div class="sipick-page-break">{inv_body}</div>')
+
+	return f"""<!DOCTYPE html>
+<html>
+<head>
+	<meta charset="utf-8" />
+	<title>{escape_html(pick_doc.name)} - {escape_html(_("Summary & Sales Invoices"))}</title>
+	{head_assets}
+	<style>
+		.sipick-page-break {{
+			page-break-before: always;
+			break-before: page;
+			margin-top: 0;
+			padding-top: 0;
+		}}
+		@media print {{
+			.sipick-page-break {{
+				page-break-before: always;
+				break-before: page;
+			}}
+		}}
+	</style>
+</head>
+<body>
+	<div class="sipick-combined-summary">{pick_body}</div>
+	{"".join(invoice_sections)}
+</body>
+</html>"""
+
+
+@frappe.whitelist()
+def get_combined_picklist_html(pick_list, invoice_print_format=None):
+	"""Return combined print HTML: Final Item Summary first, then all related Sales Invoices."""
+	return build_combined_picklist_html(pick_list, invoice_print_format=invoice_print_format)
+
+
+@frappe.whitelist()
+def get_combined_picklist_pdf(pick_list, invoice_print_format=None):
+	"""Download combined PDF: Final Item Summary first, then all related Sales Invoices."""
+	from frappe.utils.pdf import get_pdf
+
+	html = build_combined_picklist_html(pick_list, invoice_print_format=invoice_print_format)
+	pdf_bytes = get_pdf(html)
+	frappe.local.response.filename = f"{pick_list}-dispatch-pack.pdf"
+	frappe.local.response.filecontent = pdf_bytes
+	frappe.local.response.type = "pdf"
