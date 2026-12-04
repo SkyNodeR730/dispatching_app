@@ -24,6 +24,7 @@ def validate_saved_sales_invoices(invoice_names, company=None):
 			"customer_name",
 			"posting_date",
 			"grand_total",
+			"currency",
 			"status",
 		],
 	)
@@ -177,6 +178,7 @@ def get_saved_sales_invoices(
 			"customer_name",
 			"posting_date",
 			"grand_total",
+			"currency",
 			"status",
 		],
 		order_by="posting_date desc, modified desc",

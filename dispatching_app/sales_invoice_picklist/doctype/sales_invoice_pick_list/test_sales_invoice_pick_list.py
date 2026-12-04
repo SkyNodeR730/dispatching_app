@@ -1,6 +1,11 @@
 import frappe
 from frappe.tests.utils import FrappeTestCase
 
+from dispatching_app.sales_invoice_picklist.doctype.sales_invoice_pick_list.sales_invoice_pick_list import (
+	add_selected_invoices_to_pick_list,
+	get_draft_sales_invoices,
+)
+
 
 class TestSalesInvoicePickList(FrappeTestCase):
 	def _make_draft_sales_invoice(self, customer="_Test Customer", qty=5):
@@ -81,3 +86,27 @@ class TestSalesInvoicePickList(FrappeTestCase):
 		pick.save()
 		pick.submit()
 		self.assertEqual(pick.status, "Open")
+
+	def test_dialog_draft_invoice_helpers(self):
+		si_draft = self._make_draft_sales_invoice(qty=2)
+		si_submitted = self._make_draft_sales_invoice(qty=3)
+		si_submitted.submit()
+
+		rows = get_draft_sales_invoices(company="_Test Company")
+		names = [r["name"] for r in rows]
+		self.assertIn(si_draft.name, names)
+		self.assertNotIn(si_submitted.name, names)
+
+		res = add_selected_invoices_to_pick_list(
+			company="_Test Company",
+			selected_invoices=[si_draft.name],
+			existing_invoices=[],
+		)
+		self.assertEqual(len(res["invoices"]), 1)
+		self.assertEqual(res["invoices"][0]["sales_invoice"], si_draft.name)
+
+		with self.assertRaises(frappe.ValidationError):
+			add_selected_invoices_to_pick_list(
+				company="_Test Company",
+				selected_invoices=[si_submitted.name],
+			)

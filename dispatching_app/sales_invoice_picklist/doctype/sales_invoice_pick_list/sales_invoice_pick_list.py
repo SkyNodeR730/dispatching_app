@@ -3,9 +3,13 @@ from collections import OrderedDict
 import frappe
 from frappe import _
 from frappe.model.document import Document
-from frappe.utils import cint, escape_html, flt, fmt_money
+from frappe.utils import cint, escape_html, flt, fmt_money, getdate
 
-from dispatching_app.api import resolve_barcode, validate_saved_sales_invoices
+from dispatching_app.api import (
+	get_saved_sales_invoices,
+	resolve_barcode,
+	validate_saved_sales_invoices,
+)
 
 
 class SalesInvoicePickList(Document):
@@ -494,3 +498,89 @@ def create_qty_editor(pick_list):
 	editor.load_invoice_items(customer=editor.customer)
 	editor.insert()
 	return editor.name
+
+
+@frappe.whitelist()
+def get_draft_sales_invoices(
+	company,
+	customer=None,
+	from_date=None,
+	to_date=None,
+	exclude_invoices=None,
+):
+	"""Return saved/draft Sales Invoices (docstatus = 0) for the selector modal."""
+	if from_date and to_date and getdate(from_date) > getdate(to_date):
+		return []
+
+	return get_saved_sales_invoices(
+		company=company,
+		customer=customer,
+		from_date=from_date,
+		to_date=to_date,
+		exclude_invoices=exclude_invoices,
+	)
+
+
+@frappe.whitelist()
+def add_selected_invoices_to_pick_list(
+	company,
+	selected_invoices,
+	existing_invoices=None,
+	pick_list=None,
+):
+	"""Strictly verify selected Sales Invoices are draft (docstatus = 0) for the given company
+	and return deduplicated source rows for adding to the Pick List.
+	"""
+	if not company:
+		frappe.throw(_("Company is required."), frappe.ValidationError)
+
+	frappe.has_permission("Sales Invoice", "read", throw=True)
+
+	if pick_list:
+		pick_doc = frappe.get_doc("Sales Invoice Pick List", pick_list)
+		pick_doc.check_permission("write")
+		if pick_doc.docstatus != 0:
+			frappe.throw(
+				_("Cannot add Sales Invoices to a non-draft Pick List."),
+				frappe.ValidationError,
+			)
+
+	if isinstance(selected_invoices, str):
+		selected_invoices = frappe.parse_json(selected_invoices)
+	selected_names = list(dict.fromkeys([name for name in (selected_invoices or []) if name]))
+	if not selected_names:
+		frappe.throw(
+			_("Please select at least one saved (draft) Sales Invoice."),
+			frappe.ValidationError,
+		)
+
+	if isinstance(existing_invoices, str):
+		existing_invoices = frappe.parse_json(existing_invoices)
+	existing_set = {name for name in (existing_invoices or []) if name}
+
+	# Strict verification: throws frappe.ValidationError if any invoice is submitted/cancelled
+	verified = validate_saved_sales_invoices(selected_names, company=company)
+
+	invoices_to_add = []
+	skipped_duplicates = []
+	for name in selected_names:
+		if name in existing_set:
+			skipped_duplicates.append(name)
+			continue
+		inv = verified[name]
+		invoices_to_add.append(
+			{
+				"sales_invoice": inv.name,
+				"customer": inv.customer,
+				"customer_name": inv.customer_name,
+				"posting_date": inv.posting_date,
+				"grand_total": inv.grand_total,
+				"currency": inv.currency,
+				"status": inv.status or "Draft",
+			}
+		)
+
+	return {
+		"invoices": invoices_to_add,
+		"skipped_duplicates": skipped_duplicates,
+	}

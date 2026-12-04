@@ -192,6 +192,14 @@ function sipick_open_invoice_selector(frm) {
 		.map((r) => r.sales_invoice)
 		.filter(Boolean);
 
+	let debounce_timer = null;
+	let request_seq = 0;
+
+	const schedule_load = () => {
+		clearTimeout(debounce_timer);
+		debounce_timer = setTimeout(() => load_invoices(), 250);
+	};
+
 	const dialog = new frappe.ui.Dialog({
 		title: __("Get Saved Sales Invoices (Draft Only)"),
 		size: "large",
@@ -202,6 +210,7 @@ function sipick_open_invoice_selector(frm) {
 				label: __("Customer"),
 				options: "Customer",
 				default: frm.doc.customer_filter || "",
+				onchange: () => schedule_load(),
 			},
 			{
 				fieldtype: "Column Break",
@@ -210,6 +219,7 @@ function sipick_open_invoice_selector(frm) {
 				fieldname: "from_date",
 				fieldtype: "Date",
 				label: __("From Posting Date"),
+				onchange: () => schedule_load(),
 			},
 			{
 				fieldtype: "Column Break",
@@ -218,6 +228,7 @@ function sipick_open_invoice_selector(frm) {
 				fieldname: "to_date",
 				fieldtype: "Date",
 				label: __("To Posting Date"),
+				onchange: () => schedule_load(),
 			},
 			{
 				fieldtype: "Section Break",
@@ -231,7 +242,7 @@ function sipick_open_invoice_selector(frm) {
 		primary_action() {
 			const checked = dialog.$wrapper
 				.find("input.sipick-inv-check:checked")
-				.map((_, el) => $(el).data("name"))
+				.map((_, el) => $(el).attr("data-name"))
 				.get();
 
 			if (!checked.length) {
@@ -239,32 +250,75 @@ function sipick_open_invoice_selector(frm) {
 				return;
 			}
 
-			const rows_by_name = dialog._invoice_map || {};
-			checked.forEach((inv_name) => {
-				const inv = rows_by_name[inv_name];
-				if (inv && !existing.includes(inv.name)) {
-					const child = frm.add_child("source_invoices");
-					child.sales_invoice = inv.name;
-					child.customer = inv.customer;
-					child.customer_name = inv.customer_name;
-					child.posting_date = inv.posting_date;
-					child.grand_total = inv.grand_total;
-					child.status = inv.status;
-					existing.push(inv.name);
-				}
-			});
+			frappe.call({
+				method: "dispatching_app.sales_invoice_picklist.doctype.sales_invoice_pick_list.sales_invoice_pick_list.add_selected_invoices_to_pick_list",
+				args: {
+					company: frm.doc.company,
+					selected_invoices: checked,
+					existing_invoices: existing,
+					pick_list: frm.is_new() ? null : frm.doc.name,
+				},
+				freeze: true,
+				freeze_message: __("Verifying draft Sales Invoices..."),
+				callback(r) {
+					const verified = (r.message && r.message.invoices) || [];
+					if (!verified.length) {
+						dialog.hide();
+						return;
+					}
 
-			frm.refresh_field("source_invoices");
-			frm.dirty();
-			dialog.hide();
-			sipick_build_items_summary(frm);
+					verified.forEach((inv) => {
+						if (!existing.includes(inv.sales_invoice)) {
+							const child = frm.add_child("source_invoices");
+							child.sales_invoice = inv.sales_invoice;
+							child.customer = inv.customer;
+							child.customer_name = inv.customer_name;
+							child.posting_date = inv.posting_date;
+							child.grand_total = inv.grand_total;
+							child.status = inv.status || "Draft";
+							existing.push(inv.sales_invoice);
+						}
+					});
+
+					frm.refresh_field("source_invoices");
+					frm.dirty();
+					dialog.hide();
+					sipick_build_items_summary(frm);
+				},
+			});
 		},
 	});
 
+	const update_selection_meta = () => {
+		const wrapper = dialog.fields_dict.invoice_list_html.$wrapper;
+		const $checks = wrapper.find("input.sipick-inv-check");
+		const $checked = $checks.filter(":checked");
+		const total = $checks.length;
+		const selected = $checked.length;
+		const $master = wrapper.find(".sipick-inv-check-all");
+
+		if ($master.length) {
+			$master.prop("checked", total > 0 && selected === total);
+			$master.prop("indeterminate", selected > 0 && selected < total);
+		}
+		wrapper
+			.find(".sipick-modal-footer-meta")
+			.text(
+				__("{0} draft invoice(s) found \u2022 {1} selected", [total, selected])
+			);
+	};
+
 	const load_invoices = () => {
+		const seq = ++request_seq;
 		const values = dialog.get_values() || {};
+		const wrapper = dialog.fields_dict.invoice_list_html.$wrapper;
+
+		wrapper.html(
+			`<div class="sipick-modal-empty">${__("Loading draft Sales Invoices...")}</div>`
+		);
+
 		frappe.call({
-			method: "dispatching_app.api.get_saved_sales_invoices",
+			method: "dispatching_app.sales_invoice_picklist.doctype.sales_invoice_pick_list.sales_invoice_pick_list.get_draft_sales_invoices",
 			args: {
 				company: frm.doc.company,
 				customer: values.customer || null,
@@ -273,42 +327,59 @@ function sipick_open_invoice_selector(frm) {
 				exclude_invoices: existing,
 			},
 			callback(r) {
+				if (seq !== request_seq) {
+					return;
+				}
 				const list = r.message || [];
-				dialog._invoice_map = {};
-				list.forEach((inv) => {
-					dialog._invoice_map[inv.name] = inv;
-				});
-
-				const wrapper = dialog.fields_dict.invoice_list_html.$wrapper;
 				if (!list.length) {
 					wrapper.html(
-						`<div class="text-muted text-center" style="padding: 16px;">${__(
-							"No matching saved (draft) Sales Invoices found."
+						`<div class="sipick-modal-empty">${__(
+							"No draft Sales Invoices found for the selected filters."
 						)}</div>`
 					);
 					return;
 				}
 
 				const rows = list
-					.map(
-						(inv) => `
-						<tr>
-							<td><input type="checkbox" class="sipick-inv-check" data-name="${frappe.utils.escape_html(inv.name)}" /></td>
-							<td><strong>${frappe.utils.escape_html(inv.name)}</strong></td>
-							<td>${frappe.utils.escape_html(inv.customer_name || inv.customer || "")}</td>
-							<td>${frappe.datetime.str_to_user(inv.posting_date || "")}</td>
-							<td class="text-right">${format_currency(inv.grand_total)}</td>
-							<td><span class="indicator-pill gray">${frappe.utils.escape_html(inv.status || "Draft")}</span></td>
-						</tr>`
-					)
+					.map((inv) => {
+						const safe_name = frappe.utils.escape_html(inv.name);
+						const safe_customer = frappe.utils.escape_html(
+							inv.customer_name || inv.customer || ""
+						);
+						const posting_date = inv.posting_date
+							? frappe.datetime.str_to_user(inv.posting_date)
+							: "";
+						const grand_total = format_currency(inv.grand_total, inv.currency);
+						const status_label = frappe.utils.escape_html(inv.status || "Draft");
+						const inv_href = frappe.utils.get_form_link(
+							"Sales Invoice",
+							inv.name,
+							true,
+							`<strong>${safe_name}</strong>`
+						);
+
+						return `
+						<tr class="sipick-modal-row">
+							<td class="text-center">
+								<input type="checkbox" class="sipick-inv-check" data-name="${safe_name}" />
+							</td>
+							<td>${inv_href}</td>
+							<td>${safe_customer}</td>
+							<td>${frappe.utils.escape_html(posting_date)}</td>
+							<td class="text-right">${grand_total}</td>
+							<td><span class="indicator-pill gray"><span>${status_label}</span></span></td>
+						</tr>`;
+					})
 					.join("");
 
 				wrapper.html(`
-					<div style="max-height: 320px; overflow-y: auto; border: 1px solid var(--border-color); border-radius: 6px;">
-						<table class="table table-bordered table-hover" style="margin-bottom: 0; font-size: 12.5px;">
+					<div class="sipick-modal-table-wrap">
+						<table class="table table-bordered table-hover sipick-modal-table">
 							<thead>
 								<tr>
-									<th style="width: 34px;"><input type="checkbox" class="sipick-inv-check-all" /></th>
+									<th class="text-center" style="width: 38px;">
+										<input type="checkbox" class="sipick-inv-check-all" />
+									</th>
 									<th>${__("Sales Invoice")}</th>
 									<th>${__("Customer")}</th>
 									<th>${__("Posting Date")}</th>
@@ -319,18 +390,30 @@ function sipick_open_invoice_selector(frm) {
 							<tbody>${rows}</tbody>
 						</table>
 					</div>
+					<div class="sipick-modal-footer-meta"></div>
 				`);
 
 				wrapper.find(".sipick-inv-check-all").on("change", function () {
 					wrapper.find("input.sipick-inv-check").prop("checked", this.checked);
+					update_selection_meta();
 				});
+
+				wrapper.find("input.sipick-inv-check").on("change", () => {
+					update_selection_meta();
+				});
+
+				wrapper.find("tr.sipick-modal-row").on("click", function (e) {
+					if ($(e.target).is("input, a") || $(e.target).closest("a").length) {
+						return;
+					}
+					const $cb = $(this).find("input.sipick-inv-check");
+					$cb.prop("checked", !$cb.prop("checked")).trigger("change");
+				});
+
+				update_selection_meta();
 			},
 		});
 	};
-
-	["customer", "from_date", "to_date"].forEach((fname) => {
-		dialog.fields_dict[fname].$input.on("change", () => load_invoices());
-	});
 
 	dialog.show();
 	load_invoices();
