@@ -35,7 +35,7 @@ class TestSalesInvoicePickList(FrappeTestCase):
 		si.insert()
 		return si
 
-	def test_build_items_summary_groups_draft_invoices(self):
+	def test_build_items_summary_loads_draft_invoices_item_first(self):
 		si1 = self._make_draft_sales_invoice(qty=3)
 		si2 = self._make_draft_sales_invoice(qty=4)
 
@@ -43,7 +43,6 @@ class TestSalesInvoicePickList(FrappeTestCase):
 			{
 				"doctype": "Sales Invoice Pick List",
 				"company": "_Test Company",
-				"group_same_items": 1,
 				"source_invoices": [
 					{"sales_invoice": si1.name},
 					{"sales_invoice": si2.name},
@@ -51,9 +50,10 @@ class TestSalesInvoicePickList(FrappeTestCase):
 			}
 		)
 		result = pick.build_items_summary()
-		self.assertEqual(len(pick.items), 1)
-		self.assertEqual(pick.items[0].qty, 7)
-		self.assertEqual(pick.items[0].picked_qty, 7)
+		self.assertEqual(len(pick.items), 2)
+		self.assertEqual([r.sales_invoice for r in pick.items], [si1.name, si2.name])
+		self.assertEqual(sum(r.qty for r in pick.items), 7)
+		self.assertEqual(sum(r.picked_qty for r in pick.items), 7)
 		self.assertIn("_Test Item", result["item_summary_html"])
 		pick.insert()
 		self.assertEqual(pick.status, "Draft")
@@ -72,46 +72,83 @@ class TestSalesInvoicePickList(FrappeTestCase):
 		with self.assertRaises(frappe.ValidationError):
 			pick.insert()
 
-	def test_scan_barcode_and_submit_status_transitions(self):
-		si = self._make_draft_sales_invoice(qty=2)
+	def test_auto_adjust_picked_qty_to_stock_and_submit(self):
+		from unittest.mock import patch
+
+		si = frappe.get_doc(
+			{
+				"doctype": "Sales Invoice",
+				"customer": "_Test Customer",
+				"company": "_Test Company",
+				"currency": "INR",
+				"conversion_rate": 1,
+				"selling_price_list": "_Test Price List",
+				"price_list_currency": "INR",
+				"plc_conversion_rate": 1,
+				"items": [
+					{
+						"item_code": "_Test Item",
+						"qty": 5,
+						"rate": 100,
+						"warehouse": "_Test Warehouse - _TC",
+					},
+					{
+						"item_code": "_Test Item 2",
+						"qty": 4,
+						"rate": 50,
+						"warehouse": "_Test Warehouse - _TC",
+					},
+				],
+			}
+		)
+		si.insert()
+
+		si_extra = self._make_draft_sales_invoice(qty=2)
 		pick = frappe.get_doc(
 			{
 				"doctype": "Sales Invoice Pick List",
 				"company": "_Test Company",
-				"source_invoices": [{"sales_invoice": si.name}],
+				"source_invoices": [
+					{"sales_invoice": si.name},
+					{"sales_invoice": si_extra.name},
+				],
 			}
 		)
 		pick.build_items_summary()
-		self.assertEqual(pick.items[0].picked_qty, 2)
 		pick.insert()
 
-		# Reducing picked_qty below qty and scanning increments picked_qty; Save syncs draft SI
-		pick.items[0].picked_qty = 0
-		pick.scan_barcode_item("_Test Item")
-		self.assertEqual(pick.items[0].picked_qty, 1)
+		# Simulate avail < req (3 < 5), avail <= 0 (-2 -> 0), and avail >= req (10 >= 2)
+		stock_overrides = {
+			(si.name, "_Test Item"): 3,
+			(si.name, "_Test Item 2"): -2,
+			(si_extra.name, "_Test Item"): 10,
+		}
+		for row in pick.items:
+			row.stock_qty = stock_overrides[(row.sales_invoice, row.item_code)]
+
+		with patch.object(pick, "refresh_stock_qty"):
+			res = pick.auto_adjust_picked_qty_to_stock()
+
+		self.assertEqual(res["adjusted"], 2)
+		by_pair = {(r.sales_invoice, r.item_code): r for r in pick.items}
+		self.assertEqual(by_pair[(si.name, "_Test Item")].picked_qty, 3)
+		self.assertEqual(by_pair[(si.name, "_Test Item 2")].picked_qty, 0)
+		self.assertEqual(by_pair[(si_extra.name, "_Test Item")].picked_qty, 2)
+
+		# Save immediately syncs updated qty & zero-removal to Draft Sales Invoices, Submit completes
 		pick.save()
 		si.reload()
+		si_extra.reload()
 		self.assertEqual(si.docstatus, 0)
-		self.assertEqual(si.items[0].qty, 1)
-		self.assertEqual(pick.items[0].qty, 1)
+		self.assertEqual([(d.item_code, d.qty) for d in si.items], [("_Test Item", 3)])
+		self.assertEqual(si_extra.items[0].qty, 2)
+
 		pick.submit()
 		self.assertEqual(pick.status, "Completed")
 		si.reload()
+		si_extra.reload()
 		self.assertEqual(si.docstatus, 1)
-
-		# Default picked_qty == qty submits directly as Completed (using a fresh draft invoice)
-		si_ok = self._make_draft_sales_invoice(qty=2)
-		pick_ok = frappe.get_doc(
-			{
-				"doctype": "Sales Invoice Pick List",
-				"company": "_Test Company",
-				"source_invoices": [{"sales_invoice": si_ok.name}],
-			}
-		)
-		pick_ok.build_items_summary()
-		pick_ok.insert()
-		pick_ok.submit()
-		self.assertEqual(pick_ok.status, "Completed")
+		self.assertEqual(si_extra.docstatus, 1)
 
 	def test_dialog_draft_invoice_helpers(self):
 		si_draft = self._make_draft_sales_invoice(qty=2)
@@ -185,7 +222,6 @@ class TestSalesInvoicePickList(FrappeTestCase):
 			{
 				"doctype": "Sales Invoice Pick List",
 				"company": "_Test Company",
-				"group_same_items": 0,
 				"source_invoices": [
 					{"sales_invoice": si1.name},
 					{"sales_invoice": si2.name},
@@ -248,7 +284,6 @@ class TestSalesInvoicePickList(FrappeTestCase):
 			{
 				"doctype": "Sales Invoice Pick List",
 				"company": "_Test Company",
-				"group_same_items": 0,
 				"source_invoices": [
 					{"sales_invoice": si1.name},
 					{"sales_invoice": si2.name},
@@ -276,6 +311,11 @@ class TestSalesInvoicePickList(FrappeTestCase):
 		self.assertEqual(summary["total_qty"], 14)
 		self.assertEqual(summary["total_picked_qty"], 13)
 		self.assertEqual(summary["draft_invoices"], sorted([si1.name, si2.name]))
+		self.assertEqual(summary["related_invoices"], [si1.name, si2.name])
+		self.assertIn("driver_name", summary)
+		self.assertIn("driver_mobile", summary)
+		self.assertIsInstance(summary["driver_names"], list)
+		self.assertIsInstance(summary["driver_mobiles"], list)
 
 		html = pick.get_item_summary_html()
 		for expected_header in (
@@ -297,7 +337,6 @@ class TestSalesInvoicePickList(FrappeTestCase):
 			{
 				"doctype": "Sales Invoice Pick List",
 				"company": "_Test Company",
-				"group_same_items": 0,
 				"source_invoices": [{"sales_invoice": si.name}],
 			}
 		)
@@ -360,7 +399,6 @@ class TestSalesInvoicePickList(FrappeTestCase):
 			{
 				"doctype": "Sales Invoice Pick List",
 				"company": "_Test Company",
-				"group_same_items": 0,
 				"source_invoices": [{"sales_invoice": si.name}],
 			}
 		)

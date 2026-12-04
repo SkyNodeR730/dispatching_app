@@ -15,12 +15,6 @@
   "posting_date",
   "parent_warehouse",
   "status",
-  "settings_section",
-  "scan_barcode",
-  "group_same_items",
-  "column_break_settings",
-  "prompt_user_for_warehouse",
-  "consider_project_for_item_picker",
   "source_invoices",
   "items_section",
   "items",
@@ -92,39 +86,6 @@
    "read_only": 1
   },
   {
-   "fieldname": "settings_section",
-   "fieldtype": "Section Break",
-   "label": "Picker Options"
-  },
-  {
-   "fieldname": "scan_barcode",
-   "fieldtype": "Data",
-   "label": "Scan Barcode",
-   "options": "Barcode"
-  },
-  {
-   "default": "0",
-   "fieldname": "group_same_items",
-   "fieldtype": "Check",
-   "label": "Group Same Items"
-  },
-  {
-   "fieldname": "column_break_settings",
-   "fieldtype": "Column Break"
-  },
-  {
-   "default": "0",
-   "fieldname": "prompt_user_for_warehouse",
-   "fieldtype": "Check",
-   "label": "Prompt User for Warehouse"
-  },
-  {
-   "default": "0",
-   "fieldname": "consider_project_for_item_picker",
-   "fieldtype": "Check",
-   "label": "Consider Project for Item Picker"
-  },
-  {
    "fieldname": "source_invoices",
    "fieldtype": "Table",
    "hidden": 1,
@@ -167,7 +128,7 @@
  "index_web_pages_for_search": 1,
  "is_submittable": 1,
  "links": [],
- "modified": "2026-12-04 19:30:00.000000",
+ "modified": "2026-12-04 21:05:00.000000",
  "modified_by": "Administrator",
  "module": "Sales Invoice Picklist",
  "name": "Sales Invoice Pick List",

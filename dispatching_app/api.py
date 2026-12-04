@@ -325,69 +325,6 @@ def get_saved_sales_invoices(
 	)
 
 
-def resolve_barcode(barcode):
-	"""Resolve a scanned barcode via Item Barcode, Serial No, Batch, or Item Code."""
-	code = (barcode or "").strip()
-	if not code:
-		return None
-
-	item_barcode = frappe.db.get_value(
-		"Item Barcode",
-		{"barcode": code},
-		["parent as item_code", "uom"],
-		as_dict=True,
-	)
-	if item_barcode and item_barcode.get("item_code"):
-		return {
-			"item_code": item_barcode.item_code,
-			"uom": item_barcode.uom,
-			"batch_no": None,
-			"serial_no": None,
-			"warehouse": None,
-		}
-
-	serial_info = frappe.db.get_value(
-		"Serial No",
-		code,
-		["name", "item_code", "warehouse", "batch_no"],
-		as_dict=True,
-	)
-	if serial_info and serial_info.get("item_code"):
-		return {
-			"item_code": serial_info.item_code,
-			"uom": None,
-			"batch_no": serial_info.batch_no,
-			"serial_no": serial_info.name,
-			"warehouse": serial_info.warehouse,
-		}
-
-	batch_info = frappe.db.get_value(
-		"Batch",
-		code,
-		["name", "item as item_code"],
-		as_dict=True,
-	)
-	if batch_info and batch_info.get("item_code"):
-		return {
-			"item_code": batch_info.item_code,
-			"uom": None,
-			"batch_no": batch_info.name,
-			"serial_no": None,
-			"warehouse": None,
-		}
-
-	if frappe.db.exists("Item", code):
-		return {
-			"item_code": code,
-			"uom": None,
-			"batch_no": None,
-			"serial_no": None,
-			"warehouse": None,
-		}
-
-	return None
-
-
 def get_bin_stock_qty_map(item_codes, company=None):
 	"""Return available Bin.actual_qty mapped by (item_code, warehouse) and summed by item_code."""
 	codes = list(dict.fromkeys([c for c in (item_codes or []) if c]))

@@ -38,6 +38,7 @@ frappe.ui.form.on("Sales Invoice Pick List", {
 	refresh(frm) {
 		sipick_configure_items_grid(frm);
 		sipick_setup_column_filters(frm);
+		sipick_setup_auto_adjust_grid_button(frm);
 		sipick_apply_column_filters(frm);
 		sipick_render_summary(frm);
 
@@ -51,6 +52,12 @@ frappe.ui.form.on("Sales Invoice Pick List", {
 			frm.add_custom_button(
 				__("Build Items Summary"),
 				() => sipick_build_items_summary(frm),
+				__("Actions")
+			);
+
+			frm.add_custom_button(
+				__("Auto Adjust Picked Qty to Stock"),
+				() => sipick_auto_adjust_picked_qty_to_stock(frm),
 				__("Actions")
 			);
 		}
@@ -102,64 +109,6 @@ frappe.ui.form.on("Sales Invoice Pick List", {
 				indicator: "orange",
 			});
 		}
-	},
-
-	scan_barcode(frm) {
-		const barcode = (frm.doc.scan_barcode || "").trim();
-		if (!barcode) {
-			return;
-		}
-		if (!frm.doc.items || !frm.doc.items.length) {
-			frappe.msgprint(__("Please build the items list before scanning barcodes."));
-			frm.set_value("scan_barcode", "");
-			return;
-		}
-
-		frm.call({
-			method: "scan_barcode_item",
-			doc: frm.doc,
-			args: { barcode },
-			callback(r) {
-				frm.set_value("scan_barcode", "");
-				if (r.message) {
-					const matched = r.message;
-					const target = (frm.doc.items || []).find(
-						(row) => row.idx === matched.idx || (matched.row_name && row.name === matched.row_name)
-					);
-					if (target) {
-						target.picked_qty = matched.picked_qty;
-						target.picked = matched.picked;
-						if (matched.batch_no) {
-							target.batch_no = matched.batch_no;
-						}
-						if (matched.serial_no) {
-							target.serial_no = matched.serial_no;
-						}
-						frm.refresh_field("items");
-						frm.dirty();
-					}
-					if (matched.item_summary_html) {
-						frm.fields_dict.item_summary_html.$wrapper.html(matched.item_summary_html);
-					} else {
-						sipick_render_summary(frm);
-					}
-					frappe.show_alert({
-						message: __("Picked {0}: {1} / {2}", [
-							matched.item_code,
-							matched.picked_qty,
-							matched.qty,
-						]),
-						indicator: "green",
-					});
-				}
-				setTimeout(() => {
-					const input = frm.fields_dict.scan_barcode && frm.fields_dict.scan_barcode.$input;
-					if (input) {
-						input.focus();
-					}
-				}, 50);
-			},
-		});
 	},
 });
 
@@ -834,27 +783,96 @@ function sipick_build_items_summary(frm) {
 		});
 	};
 
-	if (cint(frm.doc.prompt_user_for_warehouse) && !frm.doc.parent_warehouse) {
-		frappe.prompt(
-			[
-				{
-					fieldname: "warehouse",
-					fieldtype: "Link",
-					label: __("Default Warehouse"),
-					options: "Warehouse",
-					reqd: 1,
-					get_query: () => ({
-						filters: { company: frm.doc.company, is_group: 0 },
-					}),
-				},
-			],
-			(values) => run_build(values.warehouse),
-			__("Select Warehouse"),
-			__("Build Summary")
-		);
-	} else {
-		run_build(null);
+	run_build(null);
+}
+
+function sipick_setup_auto_adjust_grid_button(frm) {
+	const grid = frm.fields_dict.items && frm.fields_dict.items.grid;
+	if (!grid || !grid.wrapper) {
+		return;
 	}
+	grid.wrapper.find(".sipick-auto-adjust-btn").remove();
+
+	if (cint(frm.doc.docstatus) !== 0) {
+		return;
+	}
+
+	if (typeof grid.add_custom_button === "function") {
+		const $btn = grid.add_custom_button(__("Auto Adjust Picked Qty to Stock"), () => {
+			sipick_auto_adjust_picked_qty_to_stock(frm);
+		});
+		if ($btn) {
+			$btn.addClass("sipick-auto-adjust-btn btn-default");
+		}
+	} else if (grid.grid_buttons && grid.grid_buttons.length) {
+		$(
+			`<button type="button" class="btn btn-xs btn-default sipick-auto-adjust-btn" style="margin-left: 6px;">${__(
+				"Auto Adjust Picked Qty to Stock"
+			)}</button>`
+		)
+			.on("click", () => sipick_auto_adjust_picked_qty_to_stock(frm))
+			.appendTo(grid.grid_buttons);
+	}
+}
+
+function sipick_auto_adjust_picked_qty_to_stock(frm) {
+	if (cint(frm.doc.docstatus) !== 0) {
+		frappe.msgprint(__("Only draft Pick Lists can auto-adjust Picked Qty."));
+		return;
+	}
+
+	const items = frm.doc.items || [];
+	if (!items.length) {
+		frappe.msgprint(__("Please build items before auto-adjusting Picked Qty."));
+		return;
+	}
+
+	const updates = [];
+	let adjusted_count = 0;
+	let zeroed_count = 0;
+
+	items.forEach((row) => {
+		const avail = Math.max(0, flt(row.stock_qty));
+		const req = flt(row.qty);
+		const adjusted_qty = Math.min(req, avail);
+		if (flt(row.picked_qty) !== adjusted_qty) {
+			adjusted_count += 1;
+			if (adjusted_qty === 0) {
+				zeroed_count += 1;
+			}
+			updates.push(frappe.model.set_value(row.doctype, row.name, "picked_qty", adjusted_qty));
+		} else {
+			const expected_picked = req > 0 && flt(row.picked_qty) >= req ? 1 : 0;
+			if (cint(row.picked) !== expected_picked) {
+				row.picked = expected_picked;
+			}
+		}
+	});
+
+	Promise.all(updates).then(() => {
+		if (adjusted_count > 0) {
+			frm.dirty();
+		}
+		sipick_render_summary(frm);
+		if (adjusted_count > 0) {
+			const msg =
+				zeroed_count > 0
+					? __(
+							"Adjusted Picked Qty on {0} of {1} row(s) based on available Stock Qty ({2} set to 0 due to no stock).",
+							[adjusted_count, items.length, zeroed_count]
+					  )
+					: __("Adjusted Picked Qty on {0} of {1} row(s) based on available Stock Qty.", [
+							adjusted_count,
+							items.length,
+					  ]);
+			frappe.show_alert({ message: msg, indicator: "blue" });
+		} else {
+			frappe.show_alert({
+				message: __("All {0} row(s) already match available Stock Qty.", [items.length]),
+				indicator: "green",
+			});
+		}
+	});
 }
 
 function sipick_format_qty(val) {

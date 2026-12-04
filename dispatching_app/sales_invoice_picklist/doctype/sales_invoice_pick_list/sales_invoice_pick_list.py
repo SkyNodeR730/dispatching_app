@@ -1,4 +1,4 @@
-from collections import OrderedDict, defaultdict
+from collections import defaultdict
 import re
 
 import frappe
@@ -18,7 +18,6 @@ from frappe.utils import (
 from dispatching_app.api import (
 	get_bin_stock_qty_map,
 	get_saved_sales_invoices,
-	resolve_barcode,
 	validate_saved_sales_invoices,
 )
 
@@ -47,15 +46,6 @@ class SalesInvoicePickList(Document):
 				_("Cannot submit an empty Pick List. Add saved Sales Invoices and click Build Items Summary."),
 				frappe.ValidationError,
 			)
-		if self.prompt_user_for_warehouse:
-			missing_wh = [row.idx for row in self.items if not row.warehouse]
-			if missing_wh:
-				frappe.throw(
-					_("Warehouse is required for item row(s): {0}").format(
-						", ".join(str(idx) for idx in missing_wh)
-					),
-					frappe.ValidationError,
-				)
 
 	def on_submit(self):
 		self._sync_and_submit_related_sales_invoices()
@@ -440,7 +430,7 @@ class SalesInvoicePickList(Document):
 
 	@frappe.whitelist()
 	def build_items_summary(self, default_warehouse=None):
-		"""Aggregate items from selected saved (docstatus = 0) Sales Invoices."""
+		"""Build item rows from selected saved (docstatus = 0) Sales Invoices, ordered item-first."""
 		source_names = [row.sales_invoice for row in (self.source_invoices or []) if row.sales_invoice]
 		if not source_names:
 			self.set("items", [])
@@ -450,15 +440,15 @@ class SalesInvoicePickList(Document):
 
 		self.validate_source_invoices()
 		fallback_wh = self._resolve_fallback_warehouse(default_warehouse)
-		group_same = cint(self.group_same_items)
-		consider_project = cint(self.consider_project_for_item_picker)
 
 		existing_state = {}
 		for row in self.items or []:
-			if group_same:
-				key = (row.item_code, row.warehouse or "", row.uom or "")
-			else:
-				key = row.sales_invoice_item or (row.sales_invoice or "", row.item_code, row.warehouse or "", row.uom or "")
+			key = row.sales_invoice_item or (
+				row.sales_invoice or "",
+				row.item_code,
+				row.warehouse or "",
+				row.uom or "",
+			)
 			existing_state[key] = {
 				"qty": flt(row.qty),
 				"picked_qty": flt(row.picked_qty),
@@ -484,8 +474,7 @@ class SalesInvoicePickList(Document):
 				sii.stock_qty,
 				sii.batch_no,
 				sii.serial_no,
-				sii.serial_and_batch_bundle,
-				si.project
+				sii.serial_and_batch_bundle
 			FROM `tabSales Invoice Item` sii
 			INNER JOIN `tabSales Invoice` si ON si.name = sii.parent
 			WHERE si.name IN %(invoice_names)s
@@ -503,7 +492,7 @@ class SalesInvoicePickList(Document):
 		by_wh = stock_map["by_item_warehouse"]
 		by_company = stock_map["by_item_company"]
 
-		grouped = OrderedDict()
+		entries = []
 		for item in invoice_items:
 			warehouse = item.warehouse or fallback_wh
 			uom = item.uom or item.stock_uom
@@ -520,44 +509,8 @@ class SalesInvoicePickList(Document):
 				or ""
 			)
 
-			if group_same:
-				key = (
-					item.item_code,
-					warehouse,
-					uom,
-					item.project if consider_project else None,
-				)
-				if key not in grouped:
-					grouped[key] = {
-						"item_code": item.item_code,
-						"item_name": item_name,
-						"description": item.description,
-						"warehouse": warehouse,
-						"uom": uom,
-						"stock_uom": item.stock_uom,
-						"conversion_factor": cf,
-						"qty": 0.0,
-						"stock_qty": bin_stock_qty,
-						"picked_qty": 0.0,
-						"picked": 0,
-						"batch_no": item.batch_no,
-						"serial_no": item.serial_no,
-						"serial_and_batch_bundle": item.serial_and_batch_bundle,
-						"sales_invoice": item.sales_invoice,
-						"customer_name": item.customer_name or "",
-						"sales_invoice_item": item.sales_invoice_item,
-						"_invoices": [],
-						"_customers": [],
-					}
-				entry = grouped[key]
-				entry["qty"] += qty
-				if item.sales_invoice not in entry["_invoices"]:
-					entry["_invoices"].append(item.sales_invoice)
-				if item.customer_name and item.customer_name not in entry["_customers"]:
-					entry["_customers"].append(item.customer_name)
-			else:
-				row_key = item.sales_invoice_item
-				grouped[row_key] = {
+			entries.append(
+				{
 					"item_code": item.item_code,
 					"item_name": item_name,
 					"description": item.description,
@@ -575,12 +528,12 @@ class SalesInvoicePickList(Document):
 					"sales_invoice": item.sales_invoice,
 					"customer_name": item.customer_name or "",
 					"sales_invoice_item": item.sales_invoice_item,
-					"_invoices": [item.sales_invoice],
-					"_customers": [item.customer_name] if item.customer_name else [],
+					"source_invoice_refs": item.sales_invoice,
 				}
+			)
 
 		sorted_entries = sorted(
-			grouped.values(),
+			entries,
 			key=lambda e: (
 				(e.get("item_code") or "").lower(),
 				(e.get("item_name") or "").lower(),
@@ -592,19 +545,11 @@ class SalesInvoicePickList(Document):
 		self.set("items", [])
 		serialized_items = []
 		for entry in sorted_entries:
-			inv_refs = entry.pop("_invoices")
-			cust_refs = entry.pop("_customers")
-			entry["source_invoice_refs"] = ", ".join(inv_refs)
-			if cust_refs:
-				entry["customer_name"] = ", ".join(cust_refs)
-			if len(inv_refs) > 1:
-				entry["sales_invoice"] = inv_refs[0]
-				entry["sales_invoice_item"] = ""
-
-			state_key = (
-				(entry["item_code"], entry["warehouse"] or "", entry["uom"] or "")
-				if group_same
-				else entry["sales_invoice_item"]
+			state_key = entry["sales_invoice_item"] or (
+				entry["sales_invoice"] or "",
+				entry["item_code"],
+				entry["warehouse"] or "",
+				entry["uom"] or "",
 			)
 			# Default Picked Qty to Qty ("same qty is OK")
 			entry["picked_qty"] = flt(entry["qty"])
@@ -634,69 +579,221 @@ class SalesInvoicePickList(Document):
 		self.set_onload("item_summary_html", html)
 		return {"items": serialized_items, "item_summary_html": html}
 
-	@frappe.whitelist()
-	def scan_barcode_item(self, barcode):
-		"""Resolve a scanned barcode and increment picked_qty on the matching pick list row."""
-		if self.docstatus == 2:
-			frappe.throw(_("Cannot scan items on a cancelled Pick List."), frappe.ValidationError)
-
-		resolved = resolve_barcode(barcode)
-		if not resolved:
+	def auto_adjust_picked_qty_to_stock(self):
+		"""Cap each row's picked_qty to max(0, stock_qty) while keeping docstatus = 0."""
+		if self.docstatus != 0:
 			frappe.throw(
-				_("Barcode {0} did not match any Item, Batch, or Serial No.").format(
-					frappe.bold(barcode)
-				),
+				_("Only draft Pick Lists can auto-adjust Picked Qty."),
 				frappe.ValidationError,
 			)
 
-		item_code = resolved["item_code"]
-		matching_rows = [row for row in (self.items or []) if row.item_code == item_code]
-		if not matching_rows:
-			frappe.throw(
-				_("Item {0} from barcode {1} is not in this Pick List.").format(
-					frappe.bold(item_code), frappe.bold(barcode)
-				),
-				frappe.ValidationError,
-			)
-
-		# Prefer rows matching UOM / batch and still needing picking
-		def _score(row):
-			incomplete = 0 if flt(row.picked_qty) < flt(row.qty) else 1
-			uom_mismatch = 0 if (not resolved.get("uom") or row.uom == resolved["uom"]) else 1
-			batch_mismatch = 0 if (not resolved.get("batch_no") or row.batch_no == resolved["batch_no"]) else 1
-			return (incomplete, uom_mismatch, batch_mismatch, row.idx)
-
-		target_row = min(matching_rows, key=_score)
-		target_row.picked_qty = flt(target_row.picked_qty) + 1.0
-		target_row.picked = (
-			1 if (flt(target_row.qty) > 0 and flt(target_row.picked_qty) >= flt(target_row.qty)) else 0
-		)
-
-		if resolved.get("batch_no") and not target_row.batch_no:
-			target_row.batch_no = resolved["batch_no"]
-
-		if resolved.get("serial_no"):
-			existing_serials = [
-				s.strip() for s in (target_row.serial_no or "").splitlines() if s.strip()
-			]
-			if resolved["serial_no"] not in existing_serials:
-				existing_serials.append(resolved["serial_no"])
-				target_row.serial_no = "\n".join(existing_serials)
+		self.refresh_stock_qty()
+		adjusted = 0
+		for row in self.items or []:
+			avail = max(0.0, flt(row.stock_qty))
+			req = flt(row.qty)
+			target_qty = min(req, avail)
+			if flt(row.picked_qty) != target_qty:
+				row.picked_qty = target_qty
+				adjusted += 1
+			row.picked = 1 if (req > 0 and flt(row.picked_qty) >= req) else 0
 
 		html = self.get_item_summary_html()
 		self.set_onload("item_summary_html", html)
+		return {"adjusted": adjusted, "total": len(self.items or [])}
+
+	def _get_related_invoice_driver_info(self, invoice_names):
+		"""Safely fetch deduplicated Driver Name(s) and Mobile Number(s) from related
+		non-cancelled Sales Invoices (and linked Delivery Notes / Drivers if present).
+		"""
+		empty = {
+			"driver_names": [],
+			"driver_mobiles": [],
+			"driver_name": "",
+			"driver_mobile": "",
+		}
+		if not invoice_names:
+			return empty
+
+		driver_name_candidates = ("driver_name", "custom_driver_name")
+		driver_link_candidates = ("driver", "custom_driver")
+		mobile_candidates = (
+			"driver_mobile",
+			"custom_driver_mobile",
+			"mobile_no",
+			"custom_mobile_no",
+			"contact_mobile",
+		)
+
+		def _existing_fields(meta, candidates):
+			return [f for f in candidates if meta.has_field(f)]
+
+		def _first_val(row, fields):
+			for f in fields:
+				val = (row.get(f) or "").strip() if isinstance(row.get(f), str) else row.get(f)
+				if val:
+					return str(val).strip()
+			return ""
+
+		si_meta = frappe.get_meta("Sales Invoice")
+		si_name_fields = _existing_fields(si_meta, driver_name_candidates)
+		si_link_fields = _existing_fields(si_meta, driver_link_candidates)
+		si_mobile_fields = _existing_fields(si_meta, mobile_candidates)
+		si_fields = list(dict.fromkeys(["name", "docstatus"] + si_name_fields + si_link_fields + si_mobile_fields))
+
+		allowed_docstatuses = [0, 1]
+		si_rows = frappe.get_all(
+			"Sales Invoice",
+			filters={
+				"name": ["in", invoice_names],
+				"docstatus": ["in", allowed_docstatuses],
+			},
+			fields=si_fields,
+		)
+		si_by_name = {r.name: r for r in si_rows}
+
+		# Fallback to linked non-cancelled Delivery Notes when SI lacks direct driver/mobile
+		dn_by_invoice = defaultdict(list)
+		dn_rows_by_name = {}
+		dn_meta = frappe.get_meta("Delivery Note") if frappe.db.exists("DocType", "Delivery Note") else None
+		dn_name_fields = _existing_fields(dn_meta, driver_name_candidates) if dn_meta else []
+		dn_link_fields = _existing_fields(dn_meta, driver_link_candidates) if dn_meta else []
+		dn_mobile_fields = _existing_fields(dn_meta, mobile_candidates) if dn_meta else []
+
+		missing_on_si = [
+			name
+			for name in invoice_names
+			if name in si_by_name
+			and (
+				not _first_val(si_by_name[name], si_name_fields)
+				or not _first_val(si_by_name[name], si_mobile_fields)
+			)
+		]
+		if missing_on_si and (dn_name_fields or dn_link_fields or dn_mobile_fields):
+			sii_rows = frappe.get_all(
+				"Sales Invoice Item",
+				filters={
+					"parent": ["in", missing_on_si],
+					"parenttype": "Sales Invoice",
+					"delivery_note": ["is", "set"],
+				},
+				fields=["parent", "delivery_note"],
+				order_by="idx asc",
+			)
+			dn_names = []
+			seen_dn = set()
+			for r in sii_rows:
+				if r.delivery_note:
+					if r.delivery_note not in dn_by_invoice[r.parent]:
+						dn_by_invoice[r.parent].append(r.delivery_note)
+					if r.delivery_note not in seen_dn:
+						seen_dn.add(r.delivery_note)
+						dn_names.append(r.delivery_note)
+			if dn_names:
+				dn_fields = list(dict.fromkeys(["name", "docstatus"] + dn_name_fields + dn_link_fields + dn_mobile_fields))
+				for dn in frappe.get_all(
+					"Delivery Note",
+					filters={
+						"name": ["in", dn_names],
+						"docstatus": ["in", allowed_docstatuses],
+					},
+					fields=dn_fields,
+				):
+					dn_rows_by_name[dn.name] = dn
+
+		# Collect any Driver Link IDs to batch resolve full_name / cell_number / mobile_no
+		driver_ids = []
+		seen_drv = set()
+		for inv_name in invoice_names:
+			si_row = si_by_name.get(inv_name)
+			if not si_row:
+				continue
+			drv = _first_val(si_row, si_link_fields)
+			if drv and drv not in seen_drv:
+				seen_drv.add(drv)
+				driver_ids.append(drv)
+			for dn_name in dn_by_invoice.get(inv_name, []):
+				dn_row = dn_rows_by_name.get(dn_name)
+				if dn_row:
+					dn_drv = _first_val(dn_row, dn_link_fields)
+					if dn_drv and dn_drv not in seen_drv:
+						seen_drv.add(dn_drv)
+						driver_ids.append(dn_drv)
+
+		drivers_by_name = {}
+		drv_name_fields = []
+		drv_mobile_fields = []
+		if driver_ids and frappe.db.exists("DocType", "Driver"):
+			drv_meta = frappe.get_meta("Driver")
+			drv_name_fields = _existing_fields(drv_meta, ("full_name", "driver_name"))
+			drv_mobile_fields = _existing_fields(drv_meta, ("cell_number", "mobile_no", "phone"))
+			drv_fields = list(dict.fromkeys(["name"] + drv_name_fields + drv_mobile_fields))
+			for drv_row in frappe.get_all(
+				"Driver",
+				filters={"name": ["in", driver_ids]},
+				fields=drv_fields,
+			):
+				drivers_by_name[drv_row.name] = drv_row
+
+		driver_names = []
+		driver_mobiles = []
+		seen_names_ci = set()
+		seen_mobiles_ci = set()
+
+		def _add_unique(target_list, seen_ci, val):
+			cleaned = (val or "").strip()
+			if not cleaned:
+				return
+			key = cleaned.lower()
+			if key not in seen_ci:
+				seen_ci.add(key)
+				target_list.append(cleaned)
+
+		for inv_name in invoice_names:
+			si_row = si_by_name.get(inv_name)
+			if not si_row:
+				continue
+
+			d_name = _first_val(si_row, si_name_fields)
+			d_mobile = _first_val(si_row, si_mobile_fields)
+			d_link = _first_val(si_row, si_link_fields)
+
+			if (not d_name or not d_mobile) and d_link and d_link in drivers_by_name:
+				drv_doc = drivers_by_name[d_link]
+				if not d_name:
+					d_name = _first_val(drv_doc, drv_name_fields) or d_link
+				if not d_mobile:
+					d_mobile = _first_val(drv_doc, drv_mobile_fields)
+
+			for dn_name in dn_by_invoice.get(inv_name, []):
+				if d_name and d_mobile:
+					break
+				dn_row = dn_rows_by_name.get(dn_name)
+				if not dn_row:
+					continue
+				if not d_name:
+					d_name = _first_val(dn_row, dn_name_fields)
+				if not d_mobile:
+					d_mobile = _first_val(dn_row, dn_mobile_fields)
+				dn_link = _first_val(dn_row, dn_link_fields)
+				if (not d_name or not d_mobile) and dn_link and dn_link in drivers_by_name:
+					drv_doc = drivers_by_name[dn_link]
+					if not d_name:
+						d_name = _first_val(drv_doc, drv_name_fields) or dn_link
+					if not d_mobile:
+						d_mobile = _first_val(drv_doc, drv_mobile_fields)
+
+			if not d_name and d_link:
+				d_name = d_link
+
+			_add_unique(driver_names, seen_names_ci, d_name)
+			_add_unique(driver_mobiles, seen_mobiles_ci, d_mobile)
 
 		return {
-			"row_name": target_row.name,
-			"idx": target_row.idx,
-			"item_code": target_row.item_code,
-			"item_name": target_row.item_name,
-			"qty": flt(target_row.qty),
-			"picked_qty": flt(target_row.picked_qty),
-			"picked": cint(target_row.picked),
-			"batch_no": target_row.batch_no,
-			"serial_no": target_row.serial_no,
-			"item_summary_html": html,
+			"driver_names": driver_names,
+			"driver_mobiles": driver_mobiles,
+			"driver_name": ", ".join(driver_names),
+			"driver_mobile": ", ".join(driver_mobiles),
 		}
 
 	def get_item_summary_rows(self):
@@ -789,6 +886,7 @@ class SalesInvoicePickList(Document):
 		total_invoice_value = sum(
 			flt(r.grand_total) for r in source_rows if not ordered_inv_names or r.sales_invoice in valid_invoices
 		)
+		driver_info = self._get_related_invoice_driver_info(related_invoices)
 
 		return {
 			"rows": sorted_rows,
@@ -799,6 +897,10 @@ class SalesInvoicePickList(Document):
 			"total_invoice_value": total_invoice_value,
 			"draft_invoices": sorted(draft_invoices),
 			"related_invoices": related_invoices,
+			"driver_names": driver_info["driver_names"],
+			"driver_mobiles": driver_info["driver_mobiles"],
+			"driver_name": driver_info["driver_name"],
+			"driver_mobile": driver_info["driver_mobile"],
 			"generated_on": generated_on,
 		}
 
