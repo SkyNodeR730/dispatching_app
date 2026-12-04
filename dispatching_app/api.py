@@ -1,6 +1,6 @@
 import frappe
 from frappe import _
-from frappe.utils import flt, getdate
+from frappe.utils import cint, flt, getdate
 
 
 def validate_saved_sales_invoices(invoice_names, company=None):
@@ -136,15 +136,51 @@ def saved_sales_invoice_query(doctype, txt, searchfield, start, page_len, filter
 	)
 
 
-ALLOWED_DYNAMIC_FIELDS = {
-	"name": "string",
-	"customer": "string",
-	"customer_name": "string",
-	"posting_date": "date",
-	"grand_total": "float",
-	"territory": "string",
-	"sales_person": "sales_person",
+CURATED_SI_FILTER_FIELDS = [
+	{"fieldname": "name", "label": "Sales Invoice", "fieldtype": "Data", "type": "text"},
+	{"fieldname": "customer", "label": "Customer", "fieldtype": "Link", "type": "link", "options": "Customer"},
+	{"fieldname": "customer_name", "label": "Customer Name", "fieldtype": "Data", "type": "text"},
+	{"fieldname": "posting_date", "label": "Posting Date", "fieldtype": "Date", "type": "date"},
+	{"fieldname": "due_date", "label": "Due Date", "fieldtype": "Date", "type": "date"},
+	{"fieldname": "company", "label": "Company", "fieldtype": "Link", "type": "link", "options": "Company"},
+	{"fieldname": "territory", "label": "Territory", "fieldtype": "Link", "type": "link", "options": "Territory"},
+	{"fieldname": "sales_partner", "label": "Sales Partner", "fieldtype": "Link", "type": "link", "options": "Sales Partner"},
+	{"fieldname": "set_warehouse", "label": "Set Warehouse", "fieldtype": "Link", "type": "link", "options": "Warehouse"},
+	{"fieldname": "grand_total", "label": "Grand Total", "fieldtype": "Currency", "type": "number"},
+	{"fieldname": "total_qty", "label": "Total Qty", "fieldtype": "Float", "type": "number"},
+	{"fieldname": "po_no", "label": "Customer PO Number", "fieldtype": "Data", "type": "text"},
+]
+
+EXCLUDED_SI_FILTER_FIELDS = {
+	"docstatus",
+	"status",
+	"amended_from",
+	"is_return",
+	"return_against",
+	"outstanding_amount",
+	"paid_amount",
+	"base_grand_total",
+	"base_total",
+	"base_net_total",
+	"base_rounded_total",
+	"rounded_total",
+	"naming_series",
+	"title",
+	"idx",
+	"owner",
+	"modified_by",
+	"creation",
+	"modified",
+	"is_pos",
+	"is_consolidated",
+	"is_debit_note",
+	"update_billed_amount_in_sales_order",
+	"update_billed_amount_in_delivery_note",
+	"represents_company",
+	"inter_company_invoice_reference",
 }
+
+SUPPORTED_SI_FILTER_FIELDTYPES = ("Data", "Link", "Select", "Date", "Datetime", "Int", "Float", "Currency")
 
 ALLOWED_OPERATORS = {
 	"equals": "=",
@@ -159,6 +195,103 @@ ALLOWED_OPERATORS = {
 	">=": ">=",
 	"<=": "<=",
 }
+
+
+def _map_si_ui_type(fieldtype):
+	if fieldtype in ("Date", "Datetime"):
+		return "date"
+	if fieldtype in ("Int", "Float", "Currency"):
+		return "number"
+	if fieldtype == "Select":
+		return "select"
+	if fieldtype == "Link":
+		return "link"
+	return "text"
+
+
+def _build_sales_invoice_filter_fields():
+	"""Return relevant Sales Invoice list-view/standard-filter fields (excluding Draft-incompatible/clutter fields)."""
+	meta = frappe.get_meta("Sales Invoice")
+	fields = []
+	seen = set()
+
+	for spec in CURATED_SI_FILTER_FIELDS:
+		fn = spec["fieldname"]
+		if fn == "name":
+			fields.append(
+				{
+					"fieldname": "name",
+					"label": _(spec["label"]),
+					"fieldtype": "Data",
+					"type": "text",
+					"options": "",
+				}
+			)
+			seen.add(fn)
+			continue
+
+		if not meta.has_field(fn):
+			continue
+		df = meta.get_field(fn)
+		ft = (df.fieldtype if df else None) or spec["fieldtype"]
+		label = (df.label if df and df.label else None) or spec["label"]
+		options = (df.options if df and df.options else None) or spec.get("options") or ""
+		fields.append(
+			{
+				"fieldname": fn,
+				"label": _(label),
+				"fieldtype": ft,
+				"type": _map_si_ui_type(ft),
+				"options": options,
+			}
+		)
+		seen.add(fn)
+
+	for df in meta.fields or []:
+		fn = df.fieldname
+		if (
+			not fn
+			or fn in seen
+			or fn in EXCLUDED_SI_FILTER_FIELDS
+			or df.hidden
+			or not (df.in_list_view or df.in_standard_filter)
+			or df.fieldtype not in SUPPORTED_SI_FILTER_FIELDTYPES
+		):
+			continue
+		fields.append(
+			{
+				"fieldname": fn,
+				"label": _(df.label or fn),
+				"fieldtype": df.fieldtype,
+				"type": _map_si_ui_type(df.fieldtype),
+				"options": df.options or "",
+			}
+		)
+		seen.add(fn)
+
+	return fields
+
+
+def _get_allowed_dynamic_fields():
+	allowed = {"sales_person": "sales_person"}
+	for entry in _build_sales_invoice_filter_fields():
+		ft = entry.get("fieldtype")
+		if ft in ("Date", "Datetime"):
+			allowed[entry["fieldname"]] = "date"
+		elif ft == "Int":
+			allowed[entry["fieldname"]] = "int"
+		elif ft in ("Float", "Currency"):
+			allowed[entry["fieldname"]] = "float"
+		else:
+			allowed[entry["fieldname"]] = "string"
+	return allowed
+
+
+@frappe.whitelist()
+def get_sales_invoice_filter_fields():
+	"""Return Sales Invoice list-view/standard-filter field metadata for the Draft Invoice selector."""
+	frappe.has_permission("Sales Invoice", "read", throw=True)
+	return _build_sales_invoice_filter_fields()
 
 
 def _normalize_dynamic_operator(operator):
@@ -179,6 +312,8 @@ def _coerce_filter_value(fieldtype, op, value):
 			items = [str(v).strip() for v in value if str(v).strip()]
 		else:
 			items = [str(value).strip()] if value is not None else []
+		if fieldtype == "int":
+			return [cint(v) for v in items]
 		if fieldtype == "float":
 			return [flt(v) for v in items]
 		return items
@@ -192,6 +327,8 @@ def _coerce_filter_value(fieldtype, op, value):
 			return None
 		if len(parts) < 2 or parts[0] in (None, "") or parts[1] in (None, ""):
 			return None
+		if fieldtype == "int":
+			return [cint(parts[0]), cint(parts[1])]
 		if fieldtype == "float":
 			return [flt(parts[0]), flt(parts[1])]
 		return [str(parts[0]).strip(), str(parts[1]).strip()]
@@ -204,6 +341,8 @@ def _coerce_filter_value(fieldtype, op, value):
 
 	if op == "like":
 		return text if "%" in text else f"%{text}%"
+	if fieldtype == "int":
+		return cint(text)
 	if fieldtype == "float":
 		return flt(text)
 	return text
@@ -275,6 +414,7 @@ def get_saved_sales_invoices(
 			list_filters.append(["Sales Invoice", "name", "not in", excluded_clean])
 
 	if dynamic_filters:
+		allowed_fields = _get_allowed_dynamic_fields()
 		parsed_dynamic = (
 			frappe.parse_json(dynamic_filters)
 			if isinstance(dynamic_filters, str)
@@ -287,13 +427,13 @@ def get_saved_sales_invoices(
 				fieldname = (row.get("fieldname") or "").strip()
 				if not fieldname:
 					continue
-				if fieldname not in ALLOWED_DYNAMIC_FIELDS:
+				if fieldname not in allowed_fields:
 					frappe.throw(
 						_("Field {0} cannot be filtered here.").format(frappe.bold(fieldname)),
 						frappe.ValidationError,
 					)
 				op = _normalize_dynamic_operator(row.get("operator"))
-				fieldtype = ALLOWED_DYNAMIC_FIELDS[fieldname]
+				fieldtype = allowed_fields[fieldname]
 				val = _coerce_filter_value(fieldtype, op, row.get("value"))
 				if val is None or val == []:
 					continue

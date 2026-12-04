@@ -298,27 +298,77 @@ function sipick_open_invoice_selector(frm) {
 		)
 	);
 
-	const FILTER_FIELDS = [
-		{ fieldname: "name", label: __("ID"), type: "text" },
-		{ fieldname: "customer", label: __("Customer"), type: "text" },
-		{ fieldname: "customer_name", label: __("Customer Name"), type: "text" },
-		{ fieldname: "posting_date", label: __("Posting Date"), type: "date" },
-		{ fieldname: "grand_total", label: __("Grand Total"), type: "number" },
-		{ fieldname: "territory", label: __("Territory"), type: "text" },
-		{ fieldname: "sales_person", label: __("Sales Person"), type: "text" },
+	const DEFAULT_FILTER_FIELDS = [
+		{ fieldname: "name", label: __("Sales Invoice"), fieldtype: "Data", type: "text", options: "" },
+		{ fieldname: "customer", label: __("Customer"), fieldtype: "Link", type: "link", options: "Customer" },
+		{ fieldname: "customer_name", label: __("Customer Name"), fieldtype: "Data", type: "text", options: "" },
+		{ fieldname: "posting_date", label: __("Posting Date"), fieldtype: "Date", type: "date", options: "" },
+		{ fieldname: "due_date", label: __("Due Date"), fieldtype: "Date", type: "date", options: "" },
+		{ fieldname: "company", label: __("Company"), fieldtype: "Link", type: "link", options: "Company" },
+		{ fieldname: "territory", label: __("Territory"), fieldtype: "Link", type: "link", options: "Territory" },
+		{ fieldname: "sales_partner", label: __("Sales Partner"), fieldtype: "Link", type: "link", options: "Sales Partner" },
+		{ fieldname: "set_warehouse", label: __("Set Warehouse"), fieldtype: "Link", type: "link", options: "Warehouse" },
+		{ fieldname: "grand_total", label: __("Grand Total"), fieldtype: "Currency", type: "number", options: "" },
+		{ fieldname: "total_qty", label: __("Total Qty"), fieldtype: "Float", type: "number", options: "" },
+		{ fieldname: "po_no", label: __("Customer PO Number"), fieldtype: "Data", type: "text", options: "" },
 	];
 
-	const FILTER_OPERATORS = [
-		{ value: "=", label: __("Equals") },
-		{ value: "!=", label: __("Not Equals") },
-		{ value: "like", label: __("Like") },
-		{ value: "in", label: __("In") },
-		{ value: "between", label: __("Between") },
-		{ value: ">", label: ">" },
-		{ value: "<", label: "<" },
-		{ value: ">=", label: ">=" },
-		{ value: "<=", label: "<=" },
-	];
+	let FILTER_FIELDS =
+		Array.isArray(frappe._sipick_si_filter_fields) && frappe._sipick_si_filter_fields.length
+			? frappe._sipick_si_filter_fields
+			: DEFAULT_FILTER_FIELDS;
+
+	const OPERATORS_BY_TYPE = {
+		date: [
+			{ value: "=", label: __("Equals") },
+			{ value: "!=", label: __("Not Equals") },
+			{ value: "between", label: __("Between") },
+			{ value: ">=", label: ">=" },
+			{ value: "<=", label: "<=" },
+			{ value: ">", label: ">" },
+			{ value: "<", label: "<" },
+		],
+		number: [
+			{ value: "=", label: __("Equals") },
+			{ value: "!=", label: __("Not Equals") },
+			{ value: ">", label: ">" },
+			{ value: "<", label: "<" },
+			{ value: ">=", label: ">=" },
+			{ value: "<=", label: "<=" },
+			{ value: "between", label: __("Between") },
+		],
+		select: [
+			{ value: "=", label: __("Equals") },
+			{ value: "!=", label: __("Not Equals") },
+			{ value: "in", label: __("In") },
+		],
+		link: [
+			{ value: "like", label: __("Like") },
+			{ value: "=", label: __("Equals") },
+			{ value: "!=", label: __("Not Equals") },
+			{ value: "in", label: __("In") },
+		],
+		text: [
+			{ value: "like", label: __("Like") },
+			{ value: "=", label: __("Equals") },
+			{ value: "!=", label: __("Not Equals") },
+			{ value: "in", label: __("In") },
+		],
+	};
+
+	const DEFAULT_OPERATOR_BY_TYPE = {
+		date: "=",
+		number: "=",
+		select: "=",
+		link: "like",
+		text: "like",
+	};
+
+	const get_operators_for_type = (type) =>
+		OPERATORS_BY_TYPE[type] || OPERATORS_BY_TYPE.text;
+
+	const get_default_operator_for_type = (type) =>
+		DEFAULT_OPERATOR_BY_TYPE[type] || "like";
 
 	const dynamic_rows = [];
 	let row_seq = 0;
@@ -461,40 +511,68 @@ function sipick_open_invoice_selector(frm) {
 		const rows_html = dynamic_rows
 			.map((row) => {
 				const meta = get_field_meta(row.fieldname);
-				const input_type = meta.type || "text";
+				const field_type = meta.type || "text";
+				const valid_ops = get_operators_for_type(field_type);
+				if (!valid_ops.some((op) => op.value === row.operator)) {
+					row.operator = get_default_operator_for_type(field_type);
+				}
+
+				const input_type =
+					field_type === "date" || field_type === "number" ? field_type : "text";
 				const step_attr = input_type === "number" ? 'step="any"' : "";
 
 				const field_opts = FILTER_FIELDS.map(
 					(f) =>
-						`<option value="${f.fieldname}" ${
+						`<option value="${frappe.utils.escape_html(f.fieldname)}" ${
 							f.fieldname === row.fieldname ? "selected" : ""
 						}>${frappe.utils.escape_html(f.label)}</option>`
 				).join("");
 
-				const op_opts = FILTER_OPERATORS.map(
-					(op) =>
-						`<option value="${op.value}" ${
-							op.value === row.operator ? "selected" : ""
-						}>${frappe.utils.escape_html(op.label)}</option>`
-				).join("");
+				const op_opts = valid_ops
+					.map(
+						(op) =>
+							`<option value="${frappe.utils.escape_html(op.value)}" ${
+								op.value === row.operator ? "selected" : ""
+							}>${frappe.utils.escape_html(op.label)}</option>`
+					)
+					.join("");
 
-				const value_html =
-					row.operator === "between"
-						? `<div class="sipick-filter-between" style="display:flex; flex-wrap:nowrap; align-items:center; gap:6px; width:100%;">
+				let value_html = "";
+				if (row.operator === "between") {
+					value_html = `<div class="sipick-filter-between" style="display:flex; flex-wrap:nowrap; align-items:center; gap:6px; width:100%;">
 								<input type="${input_type}" ${step_attr} class="form-control sipick-filter-val1" style="flex:1 1 50%; width:50%; min-width:0; height:32px; margin:0;" value="${frappe.utils.escape_html(
-							row.value1 || ""
-						)}" placeholder="${__("From")}" />
+						row.value1 || ""
+					)}" placeholder="${__("From")}" />
 								<input type="${input_type}" ${step_attr} class="form-control sipick-filter-val2" style="flex:1 1 50%; width:50%; min-width:0; height:32px; margin:0;" value="${frappe.utils.escape_html(
-							row.value2 || ""
-						)}" placeholder="${__("To")}" />
-							</div>`
-						: `<input type="${input_type}" ${step_attr} class="form-control sipick-filter-val1" style="width:100%; height:32px; margin:0;" value="${frappe.utils.escape_html(
-								row.value1 || ""
-						  )}" placeholder="${
-								row.operator === "in"
-									? __("Comma-separated values")
-									: __("Value")
-						  }" />`;
+						row.value2 || ""
+					)}" placeholder="${__("To")}" />
+							</div>`;
+				} else if (field_type === "select" && row.operator !== "in") {
+					const select_vals = String(meta.options || "")
+						.split("\n")
+						.map((v) => v.trim())
+						.filter(Boolean);
+					const select_opts = [
+						`<option value="">${__("Select...")}</option>`,
+						...select_vals.map(
+							(v) =>
+								`<option value="${frappe.utils.escape_html(v)}" ${
+									v === row.value1 ? "selected" : ""
+								}>${frappe.utils.escape_html(__(v))}</option>`
+						),
+					].join("");
+					value_html = `<select class="form-control sipick-filter-val1" style="width:100%; height:32px; margin:0;">${select_opts}</select>`;
+				} else {
+					const placeholder =
+						row.operator === "in"
+							? __("Comma-separated values")
+							: meta.options
+								? __("Enter {0}", [__(meta.label)])
+								: __("Value");
+					value_html = `<input type="${input_type}" ${step_attr} class="form-control sipick-filter-val1" style="width:100%; height:32px; margin:0;" value="${frappe.utils.escape_html(
+						row.value1 || ""
+					)}" placeholder="${frappe.utils.escape_html(placeholder)}" />`;
+				}
 
 				return `
 				<div class="sipick-filter-row" data-row-id="${row.id}" style="display:flex; flex-wrap:nowrap; align-items:center; gap:8px; margin-bottom:8px; width:100%;">
@@ -523,10 +601,11 @@ function sipick_open_invoice_selector(frm) {
 		`);
 
 		fb_wrapper.find(".sipick-add-filter-btn").on("click", () => {
+			const default_meta = FILTER_FIELDS[0] || DEFAULT_FILTER_FIELDS[0];
 			dynamic_rows.push({
 				id: ++row_seq,
-				fieldname: "name",
-				operator: "like",
+				fieldname: default_meta.fieldname,
+				operator: get_default_operator_for_type(default_meta.type),
 				value1: "",
 				value2: "",
 			});
@@ -549,6 +628,11 @@ function sipick_open_invoice_selector(frm) {
 
 			$row.find(".sipick-filter-field").on("change", function () {
 				state.fieldname = $(this).val();
+				const next_meta = get_field_meta(state.fieldname);
+				const valid_ops = get_operators_for_type(next_meta.type);
+				if (!valid_ops.some((op) => op.value === state.operator)) {
+					state.operator = get_default_operator_for_type(next_meta.type);
+				}
 				state.value1 = "";
 				state.value2 = "";
 				render_filter_builder();
@@ -715,6 +799,21 @@ function sipick_open_invoice_selector(frm) {
 	dialog.show();
 	render_filter_builder();
 	load_invoices();
+
+	if (!Array.isArray(frappe._sipick_si_filter_fields) || !frappe._sipick_si_filter_fields.length) {
+		frappe.call({
+			method: "dispatching_app.api.get_sales_invoice_filter_fields",
+			callback(r) {
+				if (Array.isArray(r.message) && r.message.length) {
+					frappe._sipick_si_filter_fields = r.message;
+					FILTER_FIELDS = r.message;
+					if (dialog.$wrapper && dialog.$wrapper.is(":visible")) {
+						render_filter_builder();
+					}
+				}
+			},
+		});
+	}
 }
 
 function sipick_build_items_summary(frm) {

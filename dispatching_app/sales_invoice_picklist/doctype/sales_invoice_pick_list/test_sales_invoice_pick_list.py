@@ -1,6 +1,7 @@
 import frappe
 from frappe.tests.utils import FrappeTestCase
 
+from dispatching_app.api import get_sales_invoice_filter_fields
 from dispatching_app.sales_invoice_picklist.doctype.sales_invoice_pick_list.sales_invoice_pick_list import (
 	add_selected_invoices_to_pick_list,
 	append_invoice_to_pick_list,
@@ -175,6 +176,26 @@ class TestSalesInvoicePickList(FrappeTestCase):
 			)
 
 	def test_dynamic_filters_and_sales_invoice_create_button_apis(self):
+		filter_fields = get_sales_invoice_filter_fields()
+		fieldnames = [f["fieldname"] for f in filter_fields]
+		for expected_fn in (
+			"name",
+			"customer",
+			"customer_name",
+			"posting_date",
+			"due_date",
+			"company",
+			"territory",
+			"sales_partner",
+			"set_warehouse",
+			"grand_total",
+			"total_qty",
+			"po_no",
+		):
+			self.assertIn(expected_fn, fieldnames)
+		self.assertNotIn("docstatus", fieldnames)
+		self.assertNotIn("status", fieldnames)
+
 		si_small = self._make_draft_sales_invoice(qty=1)
 		si_large = self._make_draft_sales_invoice(qty=10)
 		si_sub = self._make_draft_sales_invoice(qty=10)
@@ -183,6 +204,7 @@ class TestSalesInvoicePickList(FrappeTestCase):
 		filtered = get_draft_sales_invoices(
 			company="_Test Company",
 			dynamic_filters=[
+				{"fieldname": "total_qty", "operator": "between", "value": ["5", "15"]},
 				{"fieldname": "grand_total", "operator": ">=", "value": "500"},
 				{"fieldname": "name", "operator": "like", "value": si_large.name[:6]},
 			],
@@ -196,6 +218,12 @@ class TestSalesInvoicePickList(FrappeTestCase):
 			get_draft_sales_invoices(
 				company="_Test Company",
 				dynamic_filters=[{"fieldname": "docstatus", "operator": "=", "value": "1"}],
+			)
+
+		with self.assertRaises(frappe.ValidationError):
+			get_draft_sales_invoices(
+				company="_Test Company",
+				dynamic_filters=[{"fieldname": "status", "operator": "=", "value": "Submitted"}],
 			)
 
 		pick_dict = make_sales_invoice_pick_list(si_small.name)
